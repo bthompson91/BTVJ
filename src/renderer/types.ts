@@ -1,0 +1,47 @@
+export type ParamKey = 'speed' | 'hue' | 'scale' | 'brightness' | 'strobe'
+
+export type Params = Record<ParamKey, number>
+
+export type AudioLevels = {
+  bass: number // 0..1, ~20-150 Hz
+  mid: number // 0..1, ~150-2000 Hz
+  treble: number // 0..1, ~2-12 kHz
+  level: number // 0..1, overall
+  beat: number // 0..1, decays after a bass hit
+}
+
+export type VisualState = {
+  params: Params
+  audio: AudioLevels
+  time: number // seconds, monotonic
+}
+
+export const DEFAULT_PARAMS: Params = {
+  speed: 1,
+  hue: 0.5,
+  scale: 1,
+  brightness: 1,
+  strobe: 0,
+}
+
+export const PARAM_DEFS: {
+  key: ParamKey
+  label: string
+  min: number
+  max: number
+  step: number
+}[] = [
+  { key: 'speed', label: 'Speed', min: 0, max: 3, step: 0.01 },
+  { key: 'hue', label: 'Hue', min: 0, max: 1, step: 0.01 },
+  { key: 'scale', label: 'Scale', min: 0.5, max: 2, step: 0.01 },
+  { key: 'brightness', label: 'Brightness', min: 0, max: 1.5, step: 0.01 },
+  { key: 'strobe', label: 'Strobe', min: 0, max: 1, step: 0.01 },
+]
+
+export const DEFAULT_AUDIO: AudioLevels = {
+  bass: 0,
+  mid: 0,
+  treble: 0,
+  level: 0,
+  beat: 0,
+}

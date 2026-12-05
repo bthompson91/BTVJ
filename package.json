@@ -1,0 +1,63 @@
+{
+  "build": {
+    "appId": "com.btvj.app",
+    "directories": {
+      "output": "release"
+    },
+    "extraResources": [
+      {
+        "filter": [
+          "ndi-bridge",
+          "ndi-bridge.exe"
+        ],
+        "from": "crates/ndi-bridge/target/release",
+        "to": "ndi-bridge"
+      }
+    ],
+    "files": [
+      "dist/**/*",
+      "package.json"
+    ],
+    "linux": {
+      "category": "AudioVideo",
+      "target": "AppImage"
+    },
+    "mac": {
+      "category": "public.app-category.music",
+      "target": "dmg"
+    },
+    "productName": "BTVJ",
+    "win": {
+      "target": "nsis"
+    }
+  },
+  "dependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "description": "BTVJ \u2014 cross-platform VJ software. Control UI on the main display, fullscreen visuals on a second monitor, sound-reactive, MIDI-mappable, with Syphon/Spout and NDI outputs.",
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^39.2.0",
+    "electron-builder": "^26.0.12",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.0",
+    "vite": "^7.2.0"
+  },
+  "main": "dist/main/main.js",
+  "name": "btvj",
+  "scripts": {
+    "build": "npm run build:renderer && npm run build:main",
+    "build:main": "node scripts/build-main.mjs",
+    "build:renderer": "vite build",
+    "dev": "node scripts/dev.mjs",
+    "dist": "npm run build && electron-builder",
+    "dist:linux": "npm run build && electron-builder --linux",
+    "dist:mac": "npm run build && electron-builder --mac",
+    "dist:win": "npm run build && electron-builder --win",
+    "typecheck": "tsc --noEmit"
+  },
+  "version": "0.1.0"
+}

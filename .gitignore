@@ -1,0 +1,7 @@
+node_modules/
+dist/
+release/
+target/
+crates/ndi-bridge/target/
+*.log
+.DS_Store

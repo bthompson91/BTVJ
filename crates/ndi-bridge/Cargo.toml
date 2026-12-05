@@ -1,0 +1,18 @@
+[package]
+name = "ndi-bridge"
+version = "0.1.0"
+edition = "2021"
+description = "BTVJ helper: takes a Syphon (macOS) / Spout (Windows) source and pushes it out as NDI over the network"
+license = "MIT"
+
+# No dependencies on purpose: this is a v0.1 stub that compiles
+# WITHOUT the NDI SDK. The real implementation will add grafton-ndi
+# (Rust bindings for the NDI 6 SDK) plus a Syphon/Spout client, and
+# will need the NDI SDK / runtime installed at build/run time.
+
+[[bin]]
+name = "ndi-bridge"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2

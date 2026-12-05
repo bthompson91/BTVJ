@@ -1,0 +1,36 @@
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+body { font-family: system-ui, -apple-system, sans-serif; background: #0a0a0f; color: #e8e8f0; }
+.app { max-width: 1100px; margin: 0 auto; padding: 16px; }
+header { display: flex; align-items: baseline; gap: 16px; }
+header h1 { margin: 0; font-size: 28px; letter-spacing: 2px; }
+.version { font-size: 13px; color: #888; letter-spacing: normal; }
+.hint { color: #999; font-size: 13px; }
+main { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 16px; }
+.panel { background: #14141d; border: 1px solid #262633; border-radius: 10px; padding: 14px; }
+.panel h2 { margin: 0 0 12px; font-size: 15px; text-transform: uppercase; letter-spacing: 1px; color: #aaa; }
+.panel h3 { margin: 16px 0 6px; font-size: 13px; color: #aaa; }
+.preview-panel { grid-column: 1 / -1; }
+.preview-canvas { width: 100%; aspect-ratio: 16 / 7; display: block; background: #000; border-radius: 6px; }
+.output-canvas { width: 100vw; height: 100vh; display: block; background: #000; }
+.param-row { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
+.param-row label { width: 90px; flex: none; font-size: 14px; }
+.param-row input[type='range'] { flex: 1; accent-color: #7c5cff; }
+.param-row .value { width: 44px; text-align: right; font-variant-numeric: tabular-nums; color: #bbb; }
+button { background: #262633; color: #eee; border: 1px solid #3a3a4d; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+button:hover { background: #323244; }
+button.learn.active { background: #7c5cff; border-color: #9d86ff; }
+button.unbind { padding: 4px 8px; font-size: 12px; }
+.row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.status { color: #999; font-size: 13px; }
+.note { color: #999; font-size: 13px; line-height: 1.5; }
+.note code { color: #c9b8ff; }
+.meters { display: flex; gap: 16px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+.meter { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #aaa; }
+.meter-track { width: 90px; height: 8px; background: #262633; border-radius: 4px; overflow: hidden; }
+.meter-fill { height: 100%; background: linear-gradient(90deg, #7c5cff, #00e0c6); transition: width 80ms linear; }
+.beat { font-size: 12px; color: #555; }
+.beat.hit { color: #ff5c7a; }
+select { background: #262633; color: #eee; border: 1px solid #3a3a4d; border-radius: 6px; padding: 6px 8px; }
+.toggle { font-size: 14px; }
+@media (max-width: 800px) { main { grid-template-columns: 1fr; } }
