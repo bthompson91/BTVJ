@@ -1,7 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useAudioAnalyser } from './audio'
 import { useMidi } from './midi'
-import { VisualRenderer } from './visuals'
+import { VisualRenderer, type DeckRenderInput } from './visuals'
+import {
+  DEFAULT_OVERLAY,
+  loadDecks,
+  loadOverlay,
+  loadScenes,
+  newSceneId,
+  saveDecks,
+  saveOverlay,
+  saveScenes,
+  type DeckConfig,
+  type DeckState,
+  type OverlayState,
+  type Scene,
+} from './decks'
+import { useTapTempo } from './tempo'
+import { useVideoSources } from './video'
+import { useRecorder } from './recording'
 import {
   isAudioDriven,
   isfDefaults,
@@ -38,33 +55,7 @@ import type { DisplayInfo, InstalledShaderMeta, OutputState } from '../preload/p
 const isOutput = window.location.hash === '#output'
 const hasBridge = typeof window !== 'undefined' && !!window.btvj
 
-const SELECTED_SHADER_KEY = 'btvj.selectedShader'
 const SHADER_VALUES_KEY = 'btvj.shaderValues'
-const PEDALBOARD_KEY = 'btvj.pedalboard'
-
-function loadPedalboard(): PedalInstance[] {
-  try {
-    const raw = JSON.parse(localStorage.getItem(PEDALBOARD_KEY) ?? '[]') as unknown[]
-    if (!Array.isArray(raw)) return []
-    return raw
-      .filter(
-        (p): p is PedalInstance =>
-          !!p && typeof p === 'object' &&
-          typeof (p as PedalInstance).type === 'string' &&
-          PEDAL_DEFS.some((d) => d.type === (p as PedalInstance).type),
-      )
-      .slice(0, MAX_PEDALS)
-      .map((p) => ({
-        id: typeof p.id === 'string' ? p.id : newPedal(p.type).id,
-        type: p.type,
-        enabled: p.enabled !== false,
-        wet: typeof p.wet === 'number' ? Math.min(1, Math.max(0, p.wet)) : 1,
-        params: { ...p.params },
-      }))
-  } catch {
-    return []
-  }
-}
 
 type ActiveShader = {
   meta: InstalledShaderMeta
@@ -111,6 +102,19 @@ export default function App() {
 
 /* ---------------- Output window: fullscreen visual, no chrome ---------------- */
 
+/** VHS OSD-style text overlay, shared by the preview and the output. */
+function OverlayView({ overlay, scale = 1 }: { overlay: OverlayState; scale?: number }) {
+  if (!overlay.visible || !overlay.text.trim()) return null
+  return (
+    <div
+      className={`overlay overlay-${overlay.position}`}
+      style={{ fontSize: Math.round(overlay.size * scale) }}
+    >
+      {overlay.text}
+    </div>
+  )
+}
+
 function OutputView() {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const stateRef = useRef<VisualState>({
@@ -119,8 +123,11 @@ function OutputView() {
     time: 0,
     shaderId: 'builtin',
   })
-  const activeRef = useRef<IsfShader | null>(null)
-  const failedRef = useRef<string | null>(null)
+  const overlayRef = useRef<OverlayState>({ ...DEFAULT_OVERLAY })
+  const isfCacheRef = useRef(new Map<string, IsfShader>())
+  const failedRef = useRef(new Set<string>())
+  const appliedVideoRef = useRef(['', ''])
+  const video = useVideoSources()
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -134,44 +141,114 @@ function OutputView() {
     }
     const off = window.btvj?.onVisualState((s) => {
       stateRef.current = s
+      if (s.overlay) overlayRef.current = s.overlay
     })
     let raf = 0
+    let frame = 0
     const start = performance.now()
     const tick = () => {
       raf = requestAnimationFrame(tick)
+      frame += 1
       const s = stateRef.current
       const time = s.time || (performance.now() - start) / 1000
       const audio = effectiveAudio(s.audio, s.audio.level > 0)
+
+      // v0.3 decks: render both sides of the mix, crossfade, present.
+      if (s.decks) {
+        const decks = s.decks
+        decks.forEach((deck, i) => {
+          const slot = i as 0 | 1
+          // Keep this window's video elements in line with the deck.
+          const key = `${deck.kind}:${deck.clipPath ?? ''}:${deck.playing ? 'play' : 'pause'}`
+          if (appliedVideoRef.current[i] !== key) {
+            appliedVideoRef.current[i] = key
+            void video.applyDeck(slot, deck)
+          }
+          // Clip sync: nudge this window's clip towards the control
+          // clock if it has drifted (throttled, every ~30 frames).
+          if (deck.kind === 'clip' && frame % 30 === 0 && s.videoTimes) {
+            const el = video.getVideo(slot)
+            const target = s.videoTimes[i] ?? 0
+            if (el && s.videoPlaying?.[i] && Math.abs(el.currentTime - target) > 0.5) {
+              try {
+                el.currentTime = target
+              } catch {
+                /* seek failed — leave it */
+              }
+            }
+          }
+        })
+        const inputs: DeckRenderInput[] = decks.map((deck, i) => {
+          let shader: IsfShader | null = null
+          if (deck.kind === 'shader' && deck.shaderId !== 'builtin') {
+            if (deck.shaderSource && !isfCacheRef.current.has(deck.shaderId)) {
+              const parsed = parseIsf(deck.shaderSource, `${deck.shaderId}.fs`)
+              if (parsed.ok) isfCacheRef.current.set(deck.shaderId, parsed.shader)
+              else {
+                console.error('Output: installed shader failed to parse:', parsed.error)
+                failedRef.current.add(deck.shaderId)
+              }
+            }
+            shader = isfCacheRef.current.get(deck.shaderId) ?? null
+            if (failedRef.current.has(deck.shaderId)) shader = null
+          }
+          return {
+            kind: deck.kind,
+            shaderId: deck.shaderId,
+            shader,
+            values: deck.isfValues ?? {},
+            params: s.params,
+            audio,
+            time,
+            video: deck.kind === 'shader' ? null : video.getVideo(i as 0 | 1),
+            pedals: deck.pedals ?? [],
+          }
+        })
+        try {
+          renderer.renderDeck(0, inputs[0])
+        } catch (err) {
+          console.error('Output: deck A render failed, falling back to built-in:', err)
+          if (inputs[0].shader) failedRef.current.add(inputs[0].shaderId)
+          renderer.renderDeck(0, { ...inputs[0], shader: null })
+        }
+        try {
+          renderer.renderDeck(1, inputs[1])
+        } catch (err) {
+          console.error('Output: deck B render failed, falling back to built-in:', err)
+          if (inputs[1].shader) failedRef.current.add(inputs[1].shaderId)
+          renderer.renderDeck(1, { ...inputs[1], shader: null })
+        }
+        renderer.presentMix(s.crossfade ?? 0, decks[0].opacity, decks[1].opacity)
+        return
+      }
+
+      // Legacy single-shader state (v0.2 control window, or fallback).
       renderer.setPedals(s.pedals ?? [])
       try {
-        if (s.shaderId === 'builtin') {
-          activeRef.current = null
+        if (s.shaderId === 'builtin' || failedRef.current.has(s.shaderId)) {
           renderer.render(s.params, audio, time)
-        } else if (failedRef.current === s.shaderId) {
-          renderer.render(s.params, audio, time)
-        } else if (s.shaderSource && activeRef.current?.id !== s.shaderId) {
-          const parsed = parseIsf(s.shaderSource, `${s.shaderId}.fs`)
-          if (!parsed.ok) {
-            failedRef.current = s.shaderId
-            console.error('Output: installed shader failed to parse:', parsed.error)
-            renderer.render(s.params, audio, time)
+        } else if (s.shaderSource) {
+          const cached = isfCacheRef.current.get(s.shaderId)
+          if (cached) {
+            renderer.renderIsf(cached, s.isfValues ?? {}, audio, time)
           } else {
-            activeRef.current = parsed.shader
-            renderer.renderIsf(parsed.shader, s.isfValues ?? {}, audio, time)
+            const parsed = parseIsf(s.shaderSource, `${s.shaderId}.fs`)
+            if (!parsed.ok) {
+              failedRef.current.add(s.shaderId)
+              console.error('Output: installed shader failed to parse:', parsed.error)
+              renderer.render(s.params, audio, time)
+            } else {
+              isfCacheRef.current.set(s.shaderId, parsed.shader)
+              renderer.renderIsf(parsed.shader, s.isfValues ?? {}, audio, time)
+            }
           }
-        } else if (activeRef.current) {
-          renderer.renderIsf(activeRef.current, s.isfValues ?? {}, audio, time)
         } else {
-          // Control hasn't sent the shader source yet — run built-in.
           renderer.render(s.params, audio, time)
         }
       } catch (err) {
-        // Compile failure: fall back to built-in, don't retry this shader.
         console.error('Output: shader render failed, falling back to built-in:', err)
-        failedRef.current = s.shaderId
-        activeRef.current = null
+        failedRef.current.add(s.shaderId)
         try {
-          renderer.setBuiltin()
           renderer.render(s.params, audio, time)
         } catch {
           /* builtin failed too — nothing more we can do */
@@ -183,9 +260,71 @@ function OutputView() {
       cancelAnimationFrame(raf)
       off?.()
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  return <canvas ref={canvasRef} className="output-canvas" />
+  const [overlay, setOverlay] = useState<OverlayState>({ ...DEFAULT_OVERLAY })
+  useEffect(() => {
+    const id = window.setInterval(() => setOverlay({ ...overlayRef.current }), 250)
+    return () => window.clearInterval(id)
+  }, [])
+
+  return (
+    <div className="output-wrap">
+      <canvas ref={canvasRef} className="output-canvas" />
+      <OverlayView overlay={overlay} scale={2} />
+    </div>
+  )
+}
+
+/** Load one deck's shader (null for built-in) + any load error. */
+function useActiveShader(shaderId: string, installed: InstalledShaderMeta[]) {
+  const [active, setActive] = useState<ActiveShader | null>(null)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    if (shaderId === 'builtin') {
+      setActive(null)
+      setError('')
+      return
+    }
+    const meta = installed.find((m) => m.id === shaderId)
+    if (!meta) return // installed list still loading
+    if (meta.error) {
+      setError(`Shader "${meta.name}" is broken: ${meta.error}`)
+      setActive(null)
+      return
+    }
+    if (!hasBridge || !window.btvj) {
+      setError('Installed shaders need the Electron app to load from disk.')
+      setActive(null)
+      return
+    }
+    let cancelled = false
+    void window.btvj
+      .shadersLoad(meta.file)
+      .then(({ source }) => {
+        if (cancelled) return
+        const parsed = parseIsf(source, meta.file)
+        if (!parsed.ok) {
+          setError(`Shader "${meta.name}" failed to parse: ${parsed.error}`)
+          setActive(null)
+          return
+        }
+        setError('')
+        setActive({ meta, source, parsed: parsed.shader })
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return
+        setError(
+          `Could not load shader "${meta.name}": ${err instanceof Error ? err.message : err}`,
+        )
+        setActive(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [shaderId, installed])
+  return { active, error }
 }
 
 /* ---------------- Control window ---------------- */
@@ -197,73 +336,114 @@ function ControlView() {
 
   const audio = useAudioAnalyser()
 
-  // --- Shaders ---
-  const [shaderId, setShaderIdState] = useState<string>(() => {
-    try {
-      return localStorage.getItem(SELECTED_SHADER_KEY) ?? 'builtin'
-    } catch {
-      return 'builtin'
-    }
-  })
-  const [installed, setInstalled] = useState<InstalledShaderMeta[]>([])
-  const [activeShader, setActiveShader] = useState<ActiveShader | null>(null)
-  const [isfValues, setIsfValues] = useState<Record<string, Record<string, IsfValue>>>(
-    loadShaderValues,
-  )
-  const [shaderError, setShaderError] = useState('')
-  const [shadersDir, setShadersDir] = useState('')
-
-  // --- Pedalboard ---
-  const [chain, setChain] = useState<PedalInstance[]>(loadPedalboard)
-  const chainRef = useRef(chain)
-  chainRef.current = chain
+  // --- Decks (v0.3): two sources, each with its own pedal chain ---
+  const [decks, setDecks] = useState<[DeckConfig, DeckConfig]>(loadDecks)
+  const decksRef = useRef(decks)
+  decksRef.current = decks
   const compStateRef = useRef(createCompressorState())
   const lastTickRef = useRef(performance.now())
 
-  const persistChain = useCallback((next: PedalInstance[]) => {
-    setChain(next)
+  const persistDecks = useCallback((next: [DeckConfig, DeckConfig]) => {
+    setDecks(next)
+    saveDecks(next)
+  }, [])
+
+  const updateDeck = useCallback(
+    (i: 0 | 1, patch: Partial<DeckConfig>) => {
+      const next = [...decksRef.current] as [DeckConfig, DeckConfig]
+      next[i] = { ...next[i], ...patch }
+      persistDecks(next)
+    },
+    [persistDecks],
+  )
+
+  const updateDeckPedal = useCallback(
+    (
+      deckIndex: 0 | 1,
+      id: string,
+      patch: Partial<PedalInstance> | ((p: PedalInstance) => PedalInstance),
+    ) => {
+      const next = [...decksRef.current] as [DeckConfig, DeckConfig]
+      next[deckIndex] = {
+        ...next[deckIndex],
+        pedals: next[deckIndex].pedals.map((p) =>
+          p.id === id ? (typeof patch === 'function' ? patch(p) : { ...p, ...patch }) : p,
+        ),
+      }
+      persistDecks(next)
+    },
+    [persistDecks],
+  )
+
+  const setDeckPedalParam = useCallback(
+    (deckIndex: 0 | 1, id: string, key: string, value: number) => {
+      updateDeckPedal(deckIndex, id, (p) => ({
+        ...p,
+        params: { ...p.params, [key]: value },
+      }))
+    },
+    [updateDeckPedal],
+  )
+
+  const failedShaderRef = useRef(new Set<string>())
+
+  const setDeckShader = useCallback(
+    (i: 0 | 1, id: string) => {
+      failedShaderRef.current.delete(id)
+      updateDeck(i, { shaderId: id, kind: 'shader' })
+    },
+    [updateDeck],
+  )
+
+  // --- Crossfader, overlay, scenes, tempo, video, recording ---
+  const [crossfade, setCrossfadeState] = useState<number>(() => {
     try {
-      localStorage.setItem(PEDALBOARD_KEY, JSON.stringify(next))
+      const v = Number(localStorage.getItem('btvj.crossfade') ?? '0')
+      return Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0
     } catch {
-      /* storage unavailable */
+      return 0
+    }
+  })
+  const crossfadeRef = useRef(crossfade)
+  crossfadeRef.current = crossfade
+  const setCrossfade = useCallback((v: number) => {
+    const next = Math.min(1, Math.max(0, v))
+    setCrossfadeState(next)
+    try {
+      localStorage.setItem('btvj.crossfade', String(next))
+    } catch {
+      /* ignore */
     }
   }, [])
 
-  const updatePedal = useCallback(
-    (id: string, patch: Partial<PedalInstance> | ((p: PedalInstance) => PedalInstance)) => {
-      const next = chainRef.current.map((p) =>
-        p.id === id ? (typeof patch === 'function' ? patch(p) : { ...p, ...patch }) : p,
-      )
-      persistChain(next)
-    },
-    [persistChain],
-  )
+  const [overlay, setOverlayState] = useState<OverlayState>(loadOverlay)
+  const overlayRef = useRef(overlay)
+  overlayRef.current = overlay
+  const setOverlay = useCallback((next: OverlayState) => {
+    setOverlayState(next)
+    saveOverlay(next)
+  }, [])
 
-  const setPedalParam = useCallback(
-    (id: string, key: string, value: number) => {
-      updatePedal(id, (p) => ({ ...p, params: { ...p.params, [key]: value } }))
-    },
-    [updatePedal],
-  )
+  const [scenes, setScenes] = useState<Scene[]>(loadScenes)
+  const scenesRef = useRef(scenes)
+  scenesRef.current = scenes
+  const [activeSceneId, setActiveSceneId] = useState<string | null>(null)
+  const [sceneName, setSceneName] = useState('')
+  const [autopilot, setAutopilot] = useState(false)
+  const [autopilotBars, setAutopilotBars] = useState(4)
+  const tempo = useTapTempo()
+  const video = useVideoSources()
+  const mixCanvasRef = useRef<HTMLCanvasElement>(null)
+  const recorder = useRecorder(() => mixCanvasRef.current)
 
-  const shaderIdRef = useRef(shaderId)
-  shaderIdRef.current = shaderId
-  const activeShaderRef = useRef<ActiveShader | null>(null)
-  activeShaderRef.current = activeShader
+  // --- Installed shaders / ISF values (shared by both decks) ---
+  const [installed, setInstalled] = useState<InstalledShaderMeta[]>([])
+  const [isfValues, setIsfValues] = useState<Record<string, Record<string, IsfValue>>>(
+    loadShaderValues,
+  )
+  const [shadersDir, setShadersDir] = useState('')
   const isfValuesRef = useRef(isfValues)
   isfValuesRef.current = isfValues
-  const failedShaderRef = useRef<string | null>(null)
-
-  const setShaderId = useCallback((id: string) => {
-    failedShaderRef.current = null
-    setShaderError('')
-    setShaderIdState(id)
-    try {
-      localStorage.setItem(SELECTED_SHADER_KEY, id)
-    } catch {
-      /* storage unavailable */
-    }
-  }, [])
 
   const setIsfValue = useCallback(
     (sid: string, name: string, value: IsfValue) => {
@@ -280,12 +460,110 @@ function ControlView() {
     [],
   )
 
+  const fireScene = useCallback(
+    (scene: Scene) => {
+      // Deep-copy so the live decks never share pedal objects with
+      // the stored snapshot.
+      const copy = JSON.parse(JSON.stringify(scene.decks)) as [DeckConfig, DeckConfig]
+      persistDecks(copy)
+      setParams({ ...scene.params })
+      setCrossfade(scene.crossfade)
+      setIsfValues((prev) => {
+        const next = { ...prev, ...scene.isfValues }
+        try {
+          localStorage.setItem(SHADER_VALUES_KEY, JSON.stringify(next))
+        } catch {
+          /* ignore */
+        }
+        return next
+      })
+      setOverlay({ ...scene.overlay })
+      setActiveSceneId(scene.id)
+    },
+    [persistDecks, setCrossfade, setOverlay],
+  )
+
+  const fireNextScene = useCallback(() => {
+    const list = scenesRef.current
+    if (list.length === 0) return
+    const idx = list.findIndex((s) => s.id === activeSceneId)
+    fireScene(list[(idx + 1) % list.length])
+  }, [activeSceneId, fireScene])
+
+  const firePrevScene = useCallback(() => {
+    const list = scenesRef.current
+    if (list.length === 0) return
+    const idx = list.findIndex((s) => s.id === activeSceneId)
+    fireScene(list[(idx - 1 + list.length) % list.length])
+  }, [activeSceneId, fireScene])
+
+  const saveScene = useCallback(() => {
+    const name = sceneName.trim() || `Scene ${scenesRef.current.length + 1}`
+    const scene: Scene = {
+      id: newSceneId(),
+      name,
+      decks: JSON.parse(JSON.stringify(decksRef.current)) as [DeckConfig, DeckConfig],
+      params: { ...paramsRef.current },
+      crossfade: crossfadeRef.current,
+      isfValues: JSON.parse(JSON.stringify(isfValuesRef.current)) as Record<
+        string,
+        Record<string, IsfValue>
+      >,
+      overlay: { ...overlayRef.current },
+    }
+    const next = [...scenesRef.current, scene]
+    setScenes(next)
+    saveScenes(next)
+    setActiveSceneId(scene.id)
+    setSceneName('')
+  }, [sceneName])
+
   const installedRef = useRef(installed)
   installedRef.current = installed
 
-  // MIDI: built-in params by key, ISF inputs by "isf:<shaderId>:<name>".
+  // MIDI targets:
+  //   built-in params by key ("speed"...)
+  //   "crossfade" — the A/B fader
+  //   "scene:next" / "scene:prev" / "scene:<id>" — fire a scene
+  //   "overlay:toggle" — show/hide the text overlay
+  //   "pedal:<pedalId>:<param>" / "pedal:<pedalId>:wet" — any deck's pedals
+  //   "isf:<shaderId>:<input>" — ISF inputs
+  // Scene/overlay targets fire on a hit (CC > 0.5, or any note-on).
+  const fireMidiTarget = useCallback(
+    (target: string, normalised: number) => {
+      if (target === 'crossfade') {
+        setCrossfade(normalised)
+        return true
+      }
+      if (target === 'overlay:toggle') {
+        if (normalised > 0.5) {
+          setOverlay({ ...overlayRef.current, visible: !overlayRef.current.visible })
+        }
+        return true
+      }
+      if (target === 'scene:next') {
+        if (normalised > 0.5) fireNextScene()
+        return true
+      }
+      if (target === 'scene:prev') {
+        if (normalised > 0.5) firePrevScene()
+        return true
+      }
+      if (target.startsWith('scene:')) {
+        if (normalised > 0.5) {
+          const scene = scenesRef.current.find((s) => s.id === target.slice('scene:'.length))
+          if (scene) fireScene(scene)
+        }
+        return true
+      }
+      return false
+    },
+    [setCrossfade, setOverlay, fireNextScene, firePrevScene, fireScene],
+  )
+
   const onMidiCc = useCallback(
     (target: string, normalised: number) => {
+      if (fireMidiTarget(target, normalised)) return
       const def = PARAM_DEFS.find((d) => d.key === target)
       if (def) {
         const value = def.min + normalised * (def.max - def.min)
@@ -295,16 +573,21 @@ function ControlView() {
       if (target.startsWith('pedal:')) {
         const [, id, key] = target.split(':')
         if (!id || !key) return
-        const pedal = chainRef.current.find((p) => p.id === id)
+        // Pedal ids are unique across decks — find which deck owns it.
+        const deckIndex = decksRef.current.findIndex((d) =>
+          d.pedals.some((p) => p.id === id),
+        ) as 0 | 1
+        if (deckIndex < 0) return
+        const pedal = decksRef.current[deckIndex].pedals.find((p) => p.id === id)
         if (!pedal) return
         if (key === 'wet') {
-          updatePedal(id, { wet: normalised })
+          updateDeckPedal(deckIndex, id, { wet: normalised })
           return
         }
         const def = PEDAL_DEFS.find((d) => d.type === pedal.type)
         const knob = def?.knobs.find((k) => k.key === key)
         if (!knob) return
-        setPedalParam(id, key, knob.min + normalised * (knob.max - knob.min))
+        setDeckPedalParam(deckIndex, id, key, knob.min + normalised * (knob.max - knob.min))
         return
       }
       if (target.startsWith('isf:')) {
@@ -318,9 +601,17 @@ function ControlView() {
         setIsfValue(sid, name, min + normalised * (max - min))
       }
     },
-    [setIsfValue, updatePedal, setPedalParam],
+    [fireMidiTarget, setIsfValue, updateDeckPedal, setDeckPedalParam],
   )
-  const midi = useMidi(onMidiCc)
+
+  // Note-on fires the same scene/overlay targets at full value.
+  const onMidiNote = useCallback(
+    (target: string, _velocity: number) => {
+      fireMidiTarget(target, 1)
+    },
+    [fireMidiTarget],
+  )
+  const midi = useMidi(onMidiCc, onMidiNote)
 
   const [displays, setDisplays] = useState<DisplayInfo[]>([])
   const [outputDisplayId, setOutputDisplayId] = useState<number | ''>('')
@@ -338,7 +629,6 @@ function ControlView() {
   const [libVisible, setLibVisible] = useState(60)
   const [installingFile, setInstallingFile] = useState<string | null>(null)
   const [libStatus, setLibStatus] = useState('')
-  const [addPedalType, setAddPedalType] = useState<PedalType>('chorus')
 
   const refreshInstalled = useCallback(async () => {
     if (!hasBridge || !window.btvj) return
@@ -380,71 +670,80 @@ function ControlView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // Resolve the selected shader id to a loaded shader (or an error).
+  // Resolve each deck's shader id to a loaded shader (or an error).
+  const activeA = useActiveShader(decks[0].shaderId, installed)
+  const activeB = useActiveShader(decks[1].shaderId, installed)
+  const activeShaders = [activeA, activeB] as const
+  const activeShadersRef = useRef(activeShaders)
+  activeShadersRef.current = activeShaders
+  const tempoRef = useRef(tempo)
+  tempoRef.current = tempo
+
+  // Seed ISF input defaults when a deck's shader first loads.
   useEffect(() => {
-    if (shaderId === 'builtin') {
-      setActiveShader(null)
-      return
-    }
-    const meta = installed.find((m) => m.id === shaderId)
-    if (!meta) return // installed list still loading
-    if (meta.error) {
-      setShaderError(`Shader "${meta.name}" is broken: ${meta.error}`)
-      setActiveShader(null)
-      return
-    }
-    if (!hasBridge || !window.btvj) {
-      setShaderError('Installed shaders need the Electron app to load from disk.')
-      setActiveShader(null)
-      return
-    }
-    let cancelled = false
-    void window.btvj
-      .shadersLoad(meta.file)
-      .then(({ source }) => {
-        if (cancelled) return
-        const parsed = parseIsf(source, meta.file)
-        if (!parsed.ok) {
-          setShaderError(`Shader "${meta.name}" failed to parse: ${parsed.error}`)
-          setActiveShader(null)
-          return
+    for (const { active } of [activeA, activeB]) {
+      if (!active) continue
+      setIsfValues((prev) => {
+        if (prev[active.parsed.id]) return prev
+        const next = { ...prev, [active.parsed.id]: isfDefaults(active.parsed) }
+        try {
+          localStorage.setItem(SHADER_VALUES_KEY, JSON.stringify(next))
+        } catch {
+          /* ignore */
         }
-        setShaderError('')
-        setActiveShader({ meta, source, parsed: parsed.shader })
-        setIsfValues((prev) => {
-          if (prev[meta.id]) return prev
-          const next = { ...prev, [meta.id]: isfDefaults(parsed.shader) }
-          try {
-            localStorage.setItem(SHADER_VALUES_KEY, JSON.stringify(next))
-          } catch {
-            /* ignore */
-          }
-          return next
-        })
+        return next
       })
-      .catch((err: unknown) => {
-        if (cancelled) return
-        setShaderError(
-          `Could not load shader "${meta.name}": ${err instanceof Error ? err.message : err}`,
-        )
-        setActiveShader(null)
-      })
-    return () => {
-      cancelled = true
     }
-  }, [shaderId, installed])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeA.active, activeB.active])
 
-  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const deckCanvasRefs = [
+    useRef<HTMLCanvasElement>(null),
+    useRef<HTMLCanvasElement>(null),
+  ]
   const startRef = useRef(performance.now())
-  const lastSentShaderRef = useRef<string>('')
+  const lastSentShaderRef = useRef<[string, string]>(['builtin', 'builtin'])
+  const lastAutoRef = useRef(Date.now())
 
-  // Preview render loop + relay state to the output window every frame.
+  // Keep each deck's video element in line with its config
+  // (clip file, camera start/stop, play/pause).
   useEffect(() => {
-    const canvas = canvasRef.current
-    if (!canvas) return
-    let renderer: VisualRenderer
+    decks.forEach((deck, i) => {
+      void video.applyDeck(i as 0 | 1, deck)
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [decks])
+
+  // Autopilot: advance through the cue list every N bars at the tap
+  // BPM (or N × 4 s when no BPM is set). Off by default.
+  useEffect(() => {
+    if (!autopilot) return
+    lastAutoRef.current = Date.now()
+    const id = window.setInterval(() => {
+      const list = scenesRef.current
+      if (list.length === 0) return
+      const intervalSec = tempo.secondsPerBar
+        ? tempo.secondsPerBar * autopilotBars
+        : autopilotBars * 4
+      if (Date.now() - lastAutoRef.current >= intervalSec * 1000) {
+        lastAutoRef.current = Date.now()
+        fireNextScene()
+      }
+    }, 500)
+    return () => window.clearInterval(id)
+  }, [autopilot, autopilotBars, tempo.secondsPerBar, fireNextScene])
+
+  // Preview render loop: deck thumbnails + mix preview, relay state
+  // to the output window every frame.
+  useEffect(() => {
+    const mixCanvas = mixCanvasRef.current
+    const deckCanvases = [deckCanvasRefs[0].current, deckCanvasRefs[1].current]
+    if (!mixCanvas || !deckCanvases[0] || !deckCanvases[1]) return
+    let mixRenderer: VisualRenderer
+    let deckRenderers: VisualRenderer[]
     try {
-      renderer = new VisualRenderer(canvas)
+      mixRenderer = new VisualRenderer(mixCanvas)
+      deckRenderers = deckCanvases.map((c) => new VisualRenderer(c!))
     } catch (err) {
       console.error(err)
       return
@@ -456,17 +755,21 @@ function ControlView() {
       const dt = Math.min(0.1, (now - lastTickRef.current) / 1000)
       lastTickRef.current = now
       const time = (now - startRef.current) / 1000
-      const micOn = audio.micStatus === 'on'
       const raw = audio.levelsRef.current
       // JS-side compressor: envelope follower on the audio levels,
       // before they reach any shader (see pedals.ts). The GLSL
-      // compressor stage handles the picture's luminance.
-      const compPedal = chainRef.current.find(
-        (p) => p.type === 'compressor' && p.enabled,
-      )
-      const aud = compPedal
+      // compressor stage handles the picture's luminance. Any deck's
+      // enabled compressor counts.
+      const compPedal = decksRef.current
+        .flatMap((d) => d.pedals)
+        .find((p) => p.type === 'compressor' && p.enabled)
+      const compressed = compPedal
         ? applyCompressorToLevels(raw, compPedal, compStateRef.current, dt)
         : raw
+      // Tap BPM overrides the audio beat when the tap clock is on.
+      const t = tempoRef.current
+      const aud: AudioLevels =
+        t.source === 'tap' ? { ...compressed, beat: t.tapBeat(now) } : compressed
       const p = paramsRef.current
       const eff: Params = {
         speed: p.speed,
@@ -475,48 +778,84 @@ function ControlView() {
         brightness: Math.min(1.5, p.brightness * (0.55 + aud.level * 0.9)),
         strobe: p.strobe,
       }
-      const active = activeShaderRef.current
-      const values = active ? (isfValuesRef.current[active.parsed.id] ?? {}) : {}
-      renderer.setPedals(chainRef.current)
-      try {
-        if (active && failedShaderRef.current !== active.parsed.id) {
-          renderer.renderIsf(active.parsed, values, aud, time)
-        } else {
-          if (active) renderer.setBuiltin()
-          renderer.render(eff, aud, time)
+      const deckInputs: DeckRenderInput[] = decksRef.current.map((deck, i) => {
+        const slot = i as 0 | 1
+        const active = activeShadersRef.current[i]?.active ?? null
+        const failed = active ? failedShaderRef.current.has(active.parsed.id) : false
+        return {
+          kind: deck.kind,
+          shaderId: deck.shaderId,
+          shader: deck.kind === 'shader' && active && !failed ? active.parsed : null,
+          values: active ? (isfValuesRef.current[active.parsed.id] ?? {}) : {},
+          params: eff,
+          audio: aud,
+          time,
+          video: deck.kind === 'shader' ? null : video.getVideo(slot),
+          pedals: deck.pedals,
         }
-      } catch (err) {
-        // ISF compile failure: fall back to built-in, never black-screen.
-        console.error('Shader render failed, falling back to built-in:', err)
-        if (active) failedShaderRef.current = active.parsed.id
-        setShaderError(
-          `Shader "${active?.meta.name ?? '?'}" failed to compile and was skipped: ${
-            err instanceof Error ? err.message : err
-          }`,
-        )
+      })
+      // Deck thumbnails (small canvases) + the mix preview.
+      deckInputs.forEach((input, i) => {
         try {
-          renderer.setBuiltin()
-          renderer.render(eff, aud, time)
-        } catch {
-          /* builtin failed too */
+          deckRenderers[i].renderDeck(0, input)
+          deckRenderers[i].presentMix(0, 1, 0)
+        } catch (err) {
+          console.error(`Deck ${i} thumbnail render failed:`, err)
+          if (input.shader) failedShaderRef.current.add(input.shaderId)
         }
-      }
+      })
+      ;([0, 1] as const).forEach((i) => {
+        try {
+          mixRenderer.renderDeck(i, deckInputs[i])
+        } catch (err) {
+          // ISF compile failure: fall back to built-in, never black-screen.
+          console.error(`Deck ${i} render failed, falling back to built-in:`, err)
+          if (deckInputs[i].shader) failedShaderRef.current.add(deckInputs[i].shaderId)
+          try {
+            mixRenderer.renderDeck(i, { ...deckInputs[i], shader: null })
+          } catch {
+            /* builtin failed too */
+          }
+        }
+      })
+      mixRenderer.presentMix(
+        crossfadeRef.current,
+        decksRef.current[0].opacity,
+        decksRef.current[1].opacity,
+      )
+
+      // Relay to the output window (shader source only when it changes
+      // — the output window caches it by shaderId).
+      const deckStates: [DeckState, DeckState] = decksRef.current.map((deck, i) => {
+        const active = activeShadersRef.current[i]?.active ?? null
+        const failed = active ? failedShaderRef.current.has(active.parsed.id) : false
+        const state: DeckState = {
+          ...deck,
+          isfValues: active ? (isfValuesRef.current[active.parsed.id] ?? {}) : {},
+        }
+        if (deck.kind === 'shader' && active && !failed) {
+          if (lastSentShaderRef.current[i] !== active.parsed.id) {
+            state.shaderSource = active.source
+            state.shaderInputs = active.parsed.inputs
+            lastSentShaderRef.current[i] = active.parsed.id
+          }
+        } else {
+          lastSentShaderRef.current[i] = 'builtin'
+        }
+        return state
+      }) as [DeckState, DeckState]
       const state: VisualState = {
         params: eff,
         audio: aud,
         time,
-        shaderId: active && failedShaderRef.current !== active.parsed.id ? active.parsed.id : 'builtin',
-        isfValues: values,
-        pedals: chainRef.current,
-      }
-      // Send the shader source only when it changes — the output
-      // window caches it by shaderId.
-      if (state.shaderId !== 'builtin' && lastSentShaderRef.current !== state.shaderId) {
-        state.shaderSource = active?.source
-        state.shaderInputs = active?.parsed.inputs
-        lastSentShaderRef.current = state.shaderId
-      } else if (state.shaderId === 'builtin') {
-        lastSentShaderRef.current = 'builtin'
+        shaderId: deckStates[0].shaderId,
+        isfValues: deckStates[0].isfValues,
+        pedals: decksRef.current[0].pedals,
+        decks: deckStates,
+        crossfade: crossfadeRef.current,
+        overlay: overlayRef.current,
+        videoTimes: [video.videoTime(0), video.videoTime(1)],
+        videoPlaying: [decksRef.current[0].playing, decksRef.current[1].playing],
       }
       window.btvj?.sendVisualState(state)
     }
@@ -617,14 +956,52 @@ function ControlView() {
     if (!hasBridge || !window.btvj) return
     try {
       await window.btvj.shadersUninstall(file)
-      if (shaderId === file.replace(/\.fs$/i, '')) setShaderId('builtin')
+      const id = file.replace(/\.fs$/i, '')
+      // Any deck using this shader falls back to built-in.
+      decksRef.current.forEach((deck, i) => {
+        if (deck.shaderId === id) updateDeck(i as 0 | 1, { shaderId: 'builtin' })
+      })
       await refreshInstalled()
     } catch (err) {
-      setShaderError(
+      setLibStatus(
         `Could not uninstall ${file}: ${err instanceof Error ? err.message : err}`,
       )
     }
   }
+
+  // Pick a video clip for a deck: Electron file dialog, or a file
+  // input in a plain browser tab (object URL — control window only).
+  const pickClip = useCallback(
+    async (deckIndex: 0 | 1) => {
+      if (hasBridge && window.btvj) {
+        const picked = await window.btvj.pickVideoFile()
+        if (!picked) return
+        updateDeck(deckIndex, {
+          kind: 'clip',
+          clipPath: picked.path,
+          clipName: picked.name,
+          playing: true,
+        })
+        return
+      }
+      const input = document.createElement('input')
+      input.type = 'file'
+      input.accept = 'video/*'
+      input.onchange = () => {
+        const file = input.files?.[0]
+        if (!file) return
+        const url = URL.createObjectURL(file)
+        updateDeck(deckIndex, {
+          kind: 'clip',
+          clipPath: url,
+          clipName: file.name,
+          playing: true,
+        })
+      }
+      input.click()
+    },
+    [updateDeck],
+  )
 
   const installedIds = new Set(installed.map((m) => m.id))
   const categories = ['All', ...Array.from(new Set(catalog.map((c) => c.category))).sort()]
@@ -643,12 +1020,14 @@ function ControlView() {
 
   const meter = audio.meter
   const micOn = audio.micStatus === 'on'
-  const activeValues = activeShader ? (isfValues[activeShader.parsed.id] ?? {}) : {}
+  const [libraryDeck, setLibraryDeck] = useState<0 | 1>(0)
+  // Tap beat shown on the meter when the tap clock is on.
+  const beatShown = tempo.source === 'tap' ? tempo.tapBeat(performance.now()) : meter.beat
 
   return (
     <div className="app">
       <header className="deck-header">
-        <h1>BTVJ <span className="version">v0.2</span></h1>
+        <h1>BTVJ <span className="version">v0.3</span></h1>
         <span className="hint">
           {hasBridge ? 'Electron' : 'Browser preview — output window, MIDI + mic still work, NDI needs the app'}
         </span>
@@ -661,143 +1040,340 @@ function ControlView() {
 
       <main>
         <section className="panel preview-panel">
-          <h2>Preview</h2>
+          <h2>Preview — Mix</h2>
           <div className="preview-deck">
-            <canvas ref={canvasRef} className="preview-canvas" />
+            <canvas ref={mixCanvasRef} className="preview-canvas" />
             <div className="osd">
               <span className="osd-play">▶ PLAY</span>
               <span className="osd-mode">SP</span>
               <TapeCounter />
             </div>
+            <OverlayView overlay={overlay} />
             <div className="scanlines" aria-hidden />
+          </div>
+          <div className="deck-thumbs">
+            <div className="deck-thumb">
+              <span className="deck-thumb-label">DECK A</span>
+              <canvas ref={deckCanvasRefs[0]} className="deck-thumb-canvas" />
+            </div>
+            <div className="deck-thumb">
+              <span className="deck-thumb-label">DECK B</span>
+              <canvas ref={deckCanvasRefs[1]} className="deck-thumb-canvas" />
+            </div>
+            <div className="crossfader">
+              <label>Crossfader</label>
+              <input
+                type="range" min={0} max={1} step={0.01} value={crossfade}
+                onChange={(e) => setCrossfade(Number(e.target.value))}
+                aria-label="Crossfader: 0 is deck A only, 1 is deck B only"
+              />
+              <span className="value">{crossfade.toFixed(2)}</span>
+              <button
+                className={midi.learnTarget === 'crossfade' ? 'learn active' : 'learn'}
+                onClick={() => midi.setLearnTarget(midi.learnTarget === 'crossfade' ? null : 'crossfade')}
+                title="MIDI Learn: click, then move a knob/fader"
+              >
+                {midi.learnTarget === 'crossfade' ? 'Move a knob…' : 'Learn'}
+              </button>
+              <span className="status">
+                {crossfade < 0.05 ? 'A only' : crossfade > 0.95 ? 'B only' : 'Mixed'}
+              </span>
+            </div>
           </div>
           <div className="meters">
             <Meter label="Bass" value={meter.bass} />
             <Meter label="Mid" value={meter.mid} />
             <Meter label="Treble" value={meter.treble} />
             <Meter label="Level" value={meter.level} />
-            <span className={`beat ${meter.beat > 0.5 ? 'hit' : ''}`}>● BEAT</span>
+            <span className={`beat ${beatShown > 0.5 ? 'hit' : ''}`}>● BEAT</span>
           </div>
         </section>
 
-        <section className="panel">
-          <h2>Shader</h2>
-          <div className="row">
-            <select
-              value={shaderId}
-              onChange={(e) => setShaderId(e.target.value)}
-            >
-              <option value="builtin">Built-in Kaleidoscope (default)</option>
-              {installed.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name}{m.error ? ` — broken` : ''}
-                </option>
-              ))}
-            </select>
-            {activeShader && (
-              <button onClick={() => void uninstallShader(activeShader.meta.file)}>
-                Uninstall
-              </button>
-            )}
+        <section className="panel decks-panel">
+          <h2>Decks — A / B</h2>
+          <p className="note">
+            Two decks, one mix. Each deck is a shader, a video clip, or
+            a live camera, with its own pedal chain. The crossfader in
+            the Preview panel blends them (0 = A only, 1 = B only).
+            Clips and camera run through the deck&apos;s pedals exactly
+            like a shader does.
+          </p>
+          <div className="decks-grid">
+            {([0, 1] as const).map((i) => (
+              <DeckCard
+                key={i}
+                index={i}
+                deck={decks[i]}
+                installed={installed}
+                activeShader={activeShaders[i].active}
+                shaderError={activeShaders[i].error}
+                isfValues={isfValues}
+                midi={midi}
+                camStatus={video.camStatus[i]}
+                camError={video.camError[i]}
+                clipError={video.clipError[i]}
+                onShader={(id) => setDeckShader(i, id)}
+                onKind={(kind) => updateDeck(i, { kind })}
+                onOpacity={(v) => updateDeck(i, { opacity: v })}
+                onPlaying={(playing) => updateDeck(i, { playing })}
+                onPickClip={() => void pickClip(i)}
+                onIsfValue={(name, v) => {
+                  const active = activeShaders[i].active
+                  if (active) setIsfValue(active.parsed.id, name, v)
+                }}
+                onUninstall={(file) => void uninstallShader(file)}
+                onAddPedal={(type) => {
+                  const next = [...decksRef.current] as [DeckConfig, DeckConfig]
+                  next[i] = {
+                    ...next[i],
+                    pedals: [...next[i].pedals, newPedal(type)],
+                  }
+                  persistDecks(next)
+                }}
+                onTogglePedal={(id, enabled) => updateDeckPedal(i, id, { enabled })}
+                onWetPedal={(id, wet) => updateDeckPedal(i, id, { wet })}
+                onPedalParam={(id, key, value) => setDeckPedalParam(i, id, key, value)}
+                onMovePedal={(id, dir) => {
+                  const next = [...decksRef.current] as [DeckConfig, DeckConfig]
+                  const arr = [...next[i].pedals]
+                  const idx = arr.findIndex((p) => p.id === id)
+                  const j = idx + dir
+                  if (idx < 0 || j < 0 || j >= arr.length) return
+                  ;[arr[idx], arr[j]] = [arr[j], arr[idx]]
+                  next[i] = { ...next[i], pedals: arr }
+                  persistDecks(next)
+                }}
+                onRemovePedal={(id) => {
+                  const next = [...decksRef.current] as [DeckConfig, DeckConfig]
+                  next[i] = {
+                    ...next[i],
+                    pedals: next[i].pedals.filter((p) => p.id !== id),
+                  }
+                  persistDecks(next)
+                }}
+              />
+            ))}
           </div>
-          {activeShader ? (
-            <p className="note">
-              {activeShader.meta.description || 'No description.'}
-              {activeShader.meta.credit ? <><br />Credit: {activeShader.meta.credit}</> : null}
-              {activeShader.meta.skipped.length > 0 ? (
-                <><br />Skipped inputs: {activeShader.meta.skipped.join(', ')}</>
-              ) : null}
-            </p>
-          ) : (
-            <p className="note">
-              Built-in kaleidoscope plasma shader. Install Ghost Arcade
-              shaders from the Shader Library below — they are downloaded
-              into your app data folder, never bundled in BTVJ.
-            </p>
-          )}
-          {shaderError && <p className="error">{shaderError}</p>}
           {shadersDir && (
             <p className="note">Installed shaders live in: <code>{shadersDir}</code></p>
           )}
-
-          {activeShader && (
-            <>
-              <h3>Shader controls</h3>
-              {activeShader.meta.inputs.length === 0 && (
-                <p className="note">This shader has no adjustable inputs.</p>
-              )}
-              {activeShader.meta.inputs.map((input) => (
-                <IsfInputRow
-                  key={input.name}
-                  shaderId={activeShader.parsed.id}
-                  input={input}
-                  value={activeValues[input.name] ?? input.default}
-                  onChange={(v) => setIsfValue(activeShader.parsed.id, input.name, v)}
-                  midi={midi}
-                />
-              ))}
-            </>
-          )}
         </section>
 
-        <section className="panel pedalboard-panel">
-          <h2>Pedalboard</h2>
+        <section className="panel scenes-panel">
+          <h2>Cue List — Scenes</h2>
           <p className="note">
-            Visual signal through guitar-pedal emulations — VHS yellow RCA
-            → pedal → TV. The chain runs as a GPU post-process on the
-            shader output, in order, in both the preview and the output
-            window, for the built-in shader and installed ISF shaders.
-            The compressor also tames the audio envelopes in JS.
-            No real VST/AU — these are built-in emulations.
+            A scene saves the full look: both decks, the global
+            parameters, the crossfader position and the text overlay.
+            Fire scenes in order through a set, or jump to one.
           </p>
           <div className="row">
-            <select
-              value={addPedalType}
-              onChange={(e) => setAddPedalType(e.target.value as PedalType)}
-            >
-              {PEDAL_DEFS.map((d) => (
-                <option key={d.type} value={d.type}>{d.label}</option>
-              ))}
-            </select>
-            <button
-              disabled={chain.length >= MAX_PEDALS}
-              onClick={() => persistChain([...chainRef.current, newPedal(addPedalType)])}
-            >
-              Add pedal
-            </button>
+            <input
+              type="text"
+              placeholder="Scene name…"
+              value={sceneName}
+              onChange={(e) => setSceneName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') saveScene()
+              }}
+            />
+            <button onClick={saveScene}>＋ Save current look</button>
+            <button onClick={firePrevScene} disabled={scenes.length === 0}>◀ Prev</button>
+            <button onClick={fireNextScene} disabled={scenes.length === 0}>Next ▶</button>
             <span className="status">
-              {chain.length}/{MAX_PEDALS} pedals
-              {chain.length === 0 && ' — chain empty, picture passes through clean.'}
+              {scenes.length === 0
+                ? 'No scenes yet — set a look, then save it.'
+                : `${scenes.length} scene${scenes.length === 1 ? '' : 's'}`}
             </span>
           </div>
-          {chain.map((pedal, idx) => (
-            <PedalRow
-              key={pedal.id}
-              pedal={pedal}
-              index={idx}
-              isFirst={idx === 0}
-              isLast={idx === chain.length - 1}
-              midi={midi}
-              onToggle={(enabled) => updatePedal(pedal.id, { enabled })}
-              onWet={(wet) => updatePedal(pedal.id, { wet })}
-              onParam={(key, value) => setPedalParam(pedal.id, key, value)}
-              onMove={(dir) => {
-                const next = [...chainRef.current]
-                const j = idx + dir
-                if (j < 0 || j >= next.length) return
-                ;[next[idx], next[j]] = [next[j], next[idx]]
-                persistChain(next)
-              }}
-              onRemove={() =>
-                persistChain(chainRef.current.filter((p) => p.id !== pedal.id))
-              }
+          <div className="row">
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={autopilot}
+                onChange={(e) => setAutopilot(e.target.checked)}
+              />{' '}
+              Autopilot — advance automatically
+            </label>
+            <select
+              value={autopilotBars}
+              onChange={(e) => setAutopilotBars(Number(e.target.value))}
+              disabled={!autopilot}
+              title="Bars between scene changes"
+            >
+              {[1, 2, 4, 8, 16].map((b) => (
+                <option key={b} value={b}>{b} bar{b === 1 ? '' : 's'}</option>
+              ))}
+            </select>
+            <span className="status">
+              {autopilot
+                ? tempo.bpm
+                  ? `Advancing every ${autopilotBars} bars (~${Math.round((tempo.secondsPerBar ?? 16) * autopilotBars)}s at ${tempo.bpm} BPM)`
+                  : `Advancing every ${autopilotBars * 4}s (no BPM set — tap one)`
+                : 'Off — scenes only change when you fire them.'}
+            </span>
+          </div>
+          {scenes.length > 0 && (
+            <div className="scene-list">
+              {scenes.map((scene, idx) => {
+                const target = `scene:${scene.id}`
+                const noteBound = Object.entries(midi.noteMappings).find(
+                  ([, key]) => key === target,
+                )?.[0]
+                const ccBound = Object.entries(midi.mappings).find(
+                  ([, key]) => key === target,
+                )?.[0]
+                const learning = midi.learnTarget === target
+                return (
+                  <div
+                    key={scene.id}
+                    className={`scene-row ${scene.id === activeSceneId ? 'scene-active' : ''}`}
+                  >
+                    <span className="scene-index">{idx + 1}</span>
+                    <strong className="scene-name">{scene.name}</strong>
+                    <span className="scene-meta">
+                      {scene.decks[0].kind === 'shader'
+                        ? scene.decks[0].shaderId
+                        : scene.decks[0].kind}{' '}
+                      /{' '}
+                      {scene.decks[1].kind === 'shader'
+                        ? scene.decks[1].shaderId
+                        : scene.decks[1].kind}
+                      {' '}· fader {scene.crossfade.toFixed(2)}
+                    </span>
+                    <button onClick={() => fireScene(scene)}>Fire</button>
+                    <button
+                      className={learning ? 'learn active' : 'learn'}
+                      onClick={() => midi.setLearnTarget(learning ? null : target)}
+                      title="MIDI Learn: click, then hit a pad/note (or move a knob)"
+                    >
+                      {learning ? 'Hit a pad…' : 'Learn'}
+                    </button>
+                    {noteBound !== undefined && (
+                      <button
+                        className="unbind"
+                        title={`Note ${noteBound} bound — click to clear`}
+                        onClick={() => midi.clearNoteMapping(Number(noteBound))}
+                      >
+                        Note {noteBound} ✕
+                      </button>
+                    )}
+                    {ccBound !== undefined && (
+                      <button
+                        className="unbind"
+                        title={`CC ${ccBound} bound — click to clear`}
+                        onClick={() => midi.clearMapping(Number(ccBound))}
+                      >
+                        CC {ccBound} ✕
+                      </button>
+                    )}
+                    <button
+                      onClick={() => {
+                        const next = scenesRef.current.filter((s) => s.id !== scene.id)
+                        setScenes(next)
+                        saveScenes(next)
+                        if (activeSceneId === scene.id) setActiveSceneId(null)
+                      }}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+          <div className="row">
+            <button
+              className={midi.learnTarget === 'scene:prev' ? 'learn active' : 'learn'}
+              onClick={() => midi.setLearnTarget(midi.learnTarget === 'scene:prev' ? null : 'scene:prev')}
+            >
+              {midi.learnTarget === 'scene:prev' ? 'Hit a pad…' : 'Learn Prev'}
+            </button>
+            <button
+              className={midi.learnTarget === 'scene:next' ? 'learn active' : 'learn'}
+              onClick={() => midi.setLearnTarget(midi.learnTarget === 'scene:next' ? null : 'scene:next')}
+            >
+              {midi.learnTarget === 'scene:next' ? 'Hit a pad…' : 'Learn Next'}
+            </button>
+            <span className="status">Prev / Next also learnable from a pad or knob.</span>
+          </div>
+        </section>
+
+        <section className="panel tempo-panel">
+          <h2>Tempo — Tap BPM</h2>
+          <p className="note">
+            Tap on the beat and the shader&apos;s beat pulse follows your
+            taps instead of the mic. Back to audio returns to mic beat
+            detection.
+          </p>
+          <div className="row">
+            <button className="tap-button" onClick={tempo.tap}>TAP</button>
+            <span className="bpm-readout">{tempo.bpm ? `${tempo.bpm}` : '–––'}</span>
+            <span className="status">BPM</span>
+            <span className="status">
+              Beat source: <strong>{tempo.source === 'tap' ? 'Tap' : 'Audio (mic)'}</strong>
+            </span>
+            {tempo.source === 'tap' && (
+              <button onClick={tempo.backToAudio}>Back to audio</button>
+            )}
+          </div>
+        </section>
+
+        <section className="panel overlay-panel">
+          <h2>Text Overlay</h2>
+          <p className="note">
+            VHS OSD text over the output (and the preview). MIDI-triggerable
+            show/hide.
+          </p>
+          <div className="row">
+            <input
+              type="text"
+              placeholder="Overlay text…"
+              value={overlay.text}
+              onChange={(e) => setOverlay({ ...overlay, text: e.target.value })}
             />
-          ))}
+            <select
+              value={overlay.position}
+              onChange={(e) =>
+                setOverlay({ ...overlay, position: e.target.value as OverlayState['position'] })
+              }
+            >
+              <option value="top-left">Top left</option>
+              <option value="top-right">Top right</option>
+              <option value="bottom-left">Bottom left</option>
+              <option value="bottom-right">Bottom right</option>
+              <option value="centre">Centre</option>
+            </select>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={overlay.visible}
+                onChange={(e) => setOverlay({ ...overlay, visible: e.target.checked })}
+              />{' '}
+              Show
+            </label>
+            <button
+              className={midi.learnTarget === 'overlay:toggle' ? 'learn active' : 'learn'}
+              onClick={() =>
+                midi.setLearnTarget(midi.learnTarget === 'overlay:toggle' ? null : 'overlay:toggle')
+              }
+              title="MIDI Learn: click, then hit a pad/note (or move a knob)"
+            >
+              {midi.learnTarget === 'overlay:toggle' ? 'Hit a pad…' : 'Learn toggle'}
+            </button>
+          </div>
+          <div className="param-row">
+            <label>Size</label>
+            <input
+              type="range" min={12} max={120} step={1} value={overlay.size}
+              onChange={(e) => setOverlay({ ...overlay, size: Number(e.target.value) })}
+            />
+            <span className="value">{overlay.size}px</span>
+          </div>
         </section>
 
         <section className="panel mixer-panel">
           <h2>Parameters — Mixer</h2>
-          <p className="note">Built-in shader parameters — only used while the Built-in Kaleidoscope shader is selected.</p>
+          <p className="note">Built-in shader parameters — shared by both decks, used whenever a deck runs the Built-in Kaleidoscope shader.</p>
           <div className="mixer-strips">
           {PARAM_DEFS.map((def) => {
             const boundCc = Object.entries(midi.mappings).find(
@@ -872,6 +1448,16 @@ function ControlView() {
               ))}
             </select>
             <button onClick={() => void loadCatalog()}>Refresh</button>
+            <label className="status">
+              Load into{' '}
+              <select
+                value={libraryDeck}
+                onChange={(e) => setLibraryDeck(Number(e.target.value) as 0 | 1)}
+              >
+                <option value={0}>Deck A</option>
+                <option value={1}>Deck B</option>
+              </select>
+            </label>
             <span className="status">
               {catalogStatus === 'loading' && 'Loading catalog…'}
               {catalogStatus === 'ok' && `${filteredCatalog.length} of ${catalog.length} shaders`}
@@ -905,9 +1491,12 @@ function ControlView() {
                   </div>
                   {isInstalled ? (
                     <button
-                      onClick={() => setShaderId(entry.id)}
+                      onClick={() => setDeckShader(libraryDeck, entry.id)}
                     >
-                      {shaderId === entry.id ? 'Selected ✓' : 'Select'}
+                      {decks[libraryDeck].shaderId === entry.id &&
+                      decks[libraryDeck].kind === 'shader'
+                        ? 'Selected ✓'
+                        : `Load into Deck ${libraryDeck === 0 ? 'A' : 'B'}`}
                     </button>
                   ) : (
                     <button
@@ -1025,6 +1614,41 @@ function ControlView() {
               ? `${outputState.visible ? 'visible' : 'hidden'}, fullscreen: ${outputState.fullscreen ? 'yes' : 'no'}, ${outputState.displayCount} display(s)`
               : '—'}
             {' '}The output window goes fullscreen on the selected (external if present) display.
+          </p>
+
+          <h3>Recording</h3>
+          <div className="row">
+            {recorder.recording ? (
+              <button className="transport-stop" onClick={recorder.stop}>
+                ■ Stop recording
+              </button>
+            ) : (
+              <button
+                className="transport-play"
+                disabled={!recorder.supported}
+                onClick={recorder.start}
+              >
+                ● Record mix
+              </button>
+            )}
+            <span className="status">
+              {recorder.recording && (
+                <>
+                  <span className="led led-red rec-blink" /> REC{' '}
+                  {Math.floor(recorder.elapsed / 60)}:
+                  {String(recorder.elapsed % 60).padStart(2, '0')}
+                </>
+              )}
+              {!recorder.recording && (recorder.status || 'Records the mix preview as WebM.')}
+            </span>
+          </div>
+          <p className="note">
+            Records the preview canvas — the identical mix to the output
+            window — as a .webm file (VP9/VP8, not MP4). In the Electron
+            app a Save dialog asks where to put it; in a browser tab it
+            downloads instead. Long takes are held in memory until you
+            stop, so keep takes reasonable.
+            {!recorder.supported && ' MediaRecorder is not available in this window.'}
           </p>
 
           <h3>Syphon / Spout</h3>
@@ -1340,6 +1964,235 @@ function PedalRow({
           </div>
         )
       })}
+    </div>
+  )
+}
+
+/** One side of the A/B mix: source picker (shader / clip / camera),
+ *  shader controls, clip/camera controls, deck level, and this
+ *  deck's own pedalboard. */
+function DeckCard({
+  index,
+  deck,
+  installed,
+  activeShader,
+  shaderError,
+  isfValues,
+  midi,
+  camStatus,
+  camError,
+  clipError,
+  onShader,
+  onKind,
+  onOpacity,
+  onPlaying,
+  onPickClip,
+  onIsfValue,
+  onUninstall,
+  onAddPedal,
+  onTogglePedal,
+  onWetPedal,
+  onPedalParam,
+  onMovePedal,
+  onRemovePedal,
+}: {
+  index: 0 | 1
+  deck: DeckConfig
+  installed: InstalledShaderMeta[]
+  activeShader: ActiveShader | null
+  shaderError: string
+  isfValues: Record<string, Record<string, IsfValue>>
+  midi: ReturnType<typeof useMidi>
+  camStatus: string
+  camError: string
+  clipError: string
+  onShader: (id: string) => void
+  onKind: (kind: DeckConfig['kind']) => void
+  onOpacity: (v: number) => void
+  onPlaying: (playing: boolean) => void
+  onPickClip: () => void
+  onIsfValue: (name: string, v: IsfValue) => void
+  onUninstall: (file: string) => void
+  onAddPedal: (type: PedalType) => void
+  onTogglePedal: (id: string, enabled: boolean) => void
+  onWetPedal: (id: string, wet: number) => void
+  onPedalParam: (id: string, key: string, value: number) => void
+  onMovePedal: (id: string, dir: -1 | 1) => void
+  onRemovePedal: (id: string) => void
+}) {
+  const [addPedalType, setAddPedalType] = useState<PedalType>('chorus')
+  const label = index === 0 ? 'A' : 'B'
+  const activeValues = activeShader ? (isfValues[activeShader.parsed.id] ?? {}) : {}
+  return (
+    <div className={`deck-card deck-${label.toLowerCase()}`}>
+      <h3>Deck {label}</h3>
+      <div className="row">
+        <select
+          value={deck.kind}
+          onChange={(e) => onKind(e.target.value as DeckConfig['kind'])}
+          aria-label={`Deck ${label} source`}
+        >
+          <option value="shader">Shader</option>
+          <option value="clip">Video clip</option>
+          <option value="camera">Live camera</option>
+        </select>
+        {deck.kind === 'shader' && (
+          <select
+            value={deck.shaderId}
+            onChange={(e) => onShader(e.target.value)}
+            aria-label={`Deck ${label} shader`}
+          >
+            <option value="builtin">Built-in Kaleidoscope (default)</option>
+            {installed.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name}{m.error ? ` — broken` : ''}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
+
+      {deck.kind === 'shader' && (
+        <>
+          {activeShader && (
+            <button onClick={() => onUninstall(activeShader.meta.file)}>
+              Uninstall {activeShader.meta.name}
+            </button>
+          )}
+          {activeShader ? (
+            <p className="note">
+              {activeShader.meta.description || 'No description.'}
+              {activeShader.meta.credit ? <><br />Credit: {activeShader.meta.credit}</> : null}
+              {activeShader.meta.skipped.length > 0 ? (
+                <><br />Skipped inputs: {activeShader.meta.skipped.join(', ')}</>
+              ) : null}
+            </p>
+          ) : (
+            <p className="note">
+              Built-in kaleidoscope plasma shader. Install Ghost Arcade
+              shaders from the Shader Library below.
+            </p>
+          )}
+          {shaderError && <p className="error">{shaderError}</p>}
+          {activeShader && (
+            <>
+              <h4>Shader controls</h4>
+              {activeShader.meta.inputs.length === 0 && (
+                <p className="note">This shader has no adjustable inputs.</p>
+              )}
+              {activeShader.meta.inputs.map((input) => (
+                <IsfInputRow
+                  key={input.name}
+                  shaderId={activeShader.parsed.id}
+                  input={input}
+                  value={activeValues[input.name] ?? input.default}
+                  onChange={(v) => onIsfValue(input.name, v)}
+                  midi={midi}
+                />
+              ))}
+            </>
+          )}
+        </>
+      )}
+
+      {deck.kind === 'clip' && (
+        <div className="video-controls">
+          <p className="note">
+            {deck.clipPath
+              ? `Clip: ${deck.clipName ?? deck.clipPath}`
+              : 'No clip picked yet.'}
+          </p>
+          <div className="row">
+            <button onClick={onPickClip}>Pick video file…</button>
+            <button
+              disabled={!deck.clipPath}
+              onClick={() => onPlaying(!deck.playing)}
+            >
+              {deck.playing ? '❚❚ Pause' : '▶ Play'}
+            </button>
+          </div>
+          {clipError && <p className="error">{clipError}</p>}
+          <p className="note">
+            Loops forever, muted. The clip runs through this deck&apos;s
+            pedals, and the output window plays the same file.
+          </p>
+        </div>
+      )}
+
+      {deck.kind === 'camera' && (
+        <div className="video-controls">
+          <p className="note">
+            Live camera into this deck — also through its pedals.
+            {camStatus === 'on'
+              ? ' Camera is running.'
+              : camStatus === 'loading'
+                ? ' Starting camera…'
+                : ' Camera is off.'}
+          </p>
+          <div className="row">
+            <button onClick={() => onKind('shader')}>Stop camera</button>
+            <span className="status">
+              Status: {camStatus}
+              {camError ? ` — ${camError}` : ''}
+            </span>
+          </div>
+          <p className="note">
+            The output window opens the camera itself too — if your
+            camera can only be opened once, the output may stay black
+            on that deck. Pick a clip or a shader for the output then.
+          </p>
+        </div>
+      )}
+
+      <div className="param-row">
+        <label>Deck level</label>
+        <input
+          type="range" min={0} max={1} step={0.01} value={deck.opacity}
+          onChange={(e) => onOpacity(Number(e.target.value))}
+        />
+        <span className="value">{deck.opacity.toFixed(2)}</span>
+      </div>
+
+      <h4>Pedalboard — Deck {label}</h4>
+      <p className="note">
+        This deck&apos;s visual signal through guitar-pedal emulations —
+        VHS yellow RCA → pedal → TV. GPU post-process, in order.
+      </p>
+      <div className="row">
+        <select
+          value={addPedalType}
+          onChange={(e) => setAddPedalType(e.target.value as PedalType)}
+        >
+          {PEDAL_DEFS.map((d) => (
+            <option key={d.type} value={d.type}>{d.label}</option>
+          ))}
+        </select>
+        <button
+          disabled={deck.pedals.length >= MAX_PEDALS}
+          onClick={() => onAddPedal(addPedalType)}
+        >
+          Add pedal
+        </button>
+        <span className="status">
+          {deck.pedals.length}/{MAX_PEDALS} pedals
+          {deck.pedals.length === 0 && ' — chain empty, picture passes through clean.'}
+        </span>
+      </div>
+      {deck.pedals.map((pedal, idx) => (
+        <PedalRow
+          key={pedal.id}
+          pedal={pedal}
+          index={idx}
+          isFirst={idx === 0}
+          isLast={idx === deck.pedals.length - 1}
+          midi={midi}
+          onToggle={(enabled) => onTogglePedal(pedal.id, enabled)}
+          onWet={(wet) => onWetPedal(pedal.id, wet)}
+          onParam={(key, value) => onPedalParam(pedal.id, key, value)}
+          onMove={(dir) => onMovePedal(pedal.id, dir)}
+          onRemove={() => onRemovePedal(pedal.id)}
+        />
+      ))}
     </div>
   )
 }

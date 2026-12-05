@@ -28,6 +28,18 @@ export type VisualState = {
   shaderInputs?: import('./isf').IsfInput[]
   /** Pedalboard chain, in order — applied as a post pass in both windows. */
   pedals?: import('./pedals').PedalInstance[]
+  // ---- v0.3: A/B decks ----
+  /** Two decks, [A, B]. When present the output window renders the
+   *  crossfaded mix of these instead of the legacy single shader above. */
+  decks?: [import('./decks').DeckState, import('./decks').DeckState]
+  /** Crossfader: 0 = deck A only, 1 = deck B only. */
+  crossfade?: number
+  /** Text overlay on the output (and preview). */
+  overlay?: import('./decks').OverlayState
+  /** Per-deck video clock (seconds) for clip sync in the output window. */
+  videoTimes?: [number, number]
+  /** Per-deck clip playing state. */
+  videoPlaying?: [boolean, boolean]
 }
 
 export const DEFAULT_PARAMS: Params = {

@@ -75,6 +75,18 @@ const api = {
       stub: boolean
     }>,
 
+  // Video clips + recording (v0.3)
+  pickVideoFile: () =>
+    ipcRenderer.invoke('btvj:pick-video-file') as Promise<{
+      path: string
+      name: string
+    } | null>,
+  saveRecording: (filename: string, data: ArrayBuffer) =>
+    ipcRenderer.invoke('btvj:save-recording', filename, data) as Promise<{
+      saved: boolean
+      path?: string
+    }>,
+
   // Installed shaders (userData/shaders, never the repo)
   shadersList: () =>
     ipcRenderer.invoke('btvj:shaders-list') as Promise<InstalledShaderMeta[]>,

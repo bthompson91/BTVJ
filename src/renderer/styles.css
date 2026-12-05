@@ -577,3 +577,196 @@ input[type='checkbox'] { accent-color: var(--amber); width: 18px; height: 18px; 
   .osd { font-size: 14px; }
   .mixer-strips input[type='range'] { height: 120px; }
 }
+
+/* ---------- v0.3: A/B decks, cue list, tempo, overlay, recording ---------- */
+
+.decks-panel { grid-column: 1 / -1; }
+.scenes-panel { grid-column: 1 / -1; }
+.tempo-panel { grid-column: 1 / -1; }
+.overlay-panel { grid-column: 1 / -1; }
+
+.decks-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+}
+
+.deck-card {
+  background: linear-gradient(180deg, #2c2c31, #1b1b1e);
+  border: 1px solid #000;
+  border-radius: 8px;
+  padding: 12px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 2px 0 #000;
+}
+
+.deck-card h3 {
+  margin: 0 0 10px;
+  font-size: 15px;
+  letter-spacing: 4px;
+  color: var(--cream);
+  text-transform: uppercase;
+}
+
+.deck-a h3 { color: var(--green); text-shadow: 0 0 10px rgba(57, 255, 106, 0.5); }
+.deck-b h3 { color: var(--amber); text-shadow: 0 0 10px rgba(255, 176, 0, 0.5); }
+
+.deck-card h4 {
+  margin: 14px 0 6px;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 2px;
+  color: var(--amber);
+}
+
+/* Deck thumbnails + crossfader under the mix preview */
+.deck-thumbs {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1.4fr;
+  gap: 12px;
+  margin-top: 12px;
+  align-items: stretch;
+}
+
+.deck-thumb {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  background: #101013;
+  border: 1px solid #000;
+  border-radius: 6px;
+  padding: 6px;
+}
+
+.deck-thumb-label {
+  font-family: var(--mono);
+  font-size: 12px;
+  letter-spacing: 3px;
+  color: var(--cream-dim);
+}
+
+.deck-thumb-canvas { width: 100%; aspect-ratio: 16 / 7; display: block; background: #000; border-radius: 3px; }
+
+.crossfader {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 6px;
+  background: linear-gradient(180deg, #2c2c31, #1b1b1e);
+  border: 1px solid #000;
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.crossfader label {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 2px;
+  color: var(--cream);
+}
+
+.crossfader input[type='range'] { flex: none; width: 100%; }
+
+/* VHS OSD text overlay (preview + output) */
+.output-wrap { position: relative; width: 100vw; height: 100vh; background: #000; }
+
+.overlay {
+  position: absolute;
+  z-index: 5;
+  font-family: var(--mono);
+  font-weight: 700;
+  letter-spacing: 3px;
+  text-transform: uppercase;
+  color: #fff;
+  text-shadow: 2px 2px 0 rgba(0, 0, 0, 0.85);
+  pointer-events: none;
+  white-space: pre-wrap;
+  max-width: 80%;
+}
+
+.preview-deck .overlay { z-index: 5; }
+.overlay-top-left { top: 44px; left: 14px; }
+.overlay-top-right { top: 44px; right: 14px; text-align: right; }
+.overlay-bottom-left { bottom: 12px; left: 14px; }
+.overlay-bottom-right { bottom: 12px; right: 14px; text-align: right; }
+.overlay-centre {
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  text-align: center;
+}
+
+/* Cue list */
+.scene-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.scene-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: #101013;
+  border: 1px solid #000;
+  border-left: 12px solid var(--trim);
+  border-radius: 4px;
+  padding: 8px 10px;
+}
+
+.scene-row.scene-active {
+  border-left-color: var(--amber);
+  background: #1c1607;
+}
+
+.scene-index {
+  font-family: var(--mono);
+  font-weight: 700;
+  color: var(--amber);
+}
+
+.scene-name { color: var(--cream); font-size: 14px; }
+.scene-meta { flex: 1; color: #999; font-size: 12px; font-family: var(--mono); }
+
+/* Tap BPM */
+.tap-button {
+  min-width: 110px;
+  min-height: 64px;
+  font-size: 22px;
+  letter-spacing: 4px;
+  border-top: 3px solid var(--amber);
+}
+
+.tap-button:active { transform: translateY(2px); }
+
+.bpm-readout {
+  font-family: var(--mono);
+  font-size: 34px;
+  font-weight: 700;
+  color: var(--amber);
+  background: #120c00;
+  border: 1px solid #4a3600;
+  border-radius: 6px;
+  padding: 4px 14px;
+  text-shadow: 0 0 12px rgba(255, 176, 0, 0.7);
+  min-width: 110px;
+  text-align: center;
+}
+
+input[type='text'] {
+  background: #0f0f12;
+  color: #eee;
+  border: 1px solid #000;
+  border-radius: 6px;
+  padding: 8px;
+  min-height: 36px;
+  flex: 1;
+  min-width: 160px;
+  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.7);
+}
+
+@media (max-width: 800px) {
+  .decks-grid { grid-template-columns: 1fr; }
+  .deck-thumbs { grid-template-columns: 1fr 1fr; }
+  .crossfader { grid-column: 1 / -1; }
+}

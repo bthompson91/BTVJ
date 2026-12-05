@@ -4,9 +4,10 @@ Cross-platform VJ software. Control UI on the main display, fullscreen
 visuals on a second monitor, sound-reactive, MIDI-mappable, with
 Syphon/Spout and NDI outputs.
 
-v0.2 — in-app Ghost Arcade shader library with direct install, an ISF
-loader so installed shaders actually run, and a pedalboard DSP chain
-that runs the visual signal through guitar-pedal emulations.
+v0.3 — A/B mixing decks with a crossfader, scenes / cue list with
+autopilot, tap BPM, video clips + live camera as deck sources, text
+overlays, and recording the mix to WebM. All in the same retro
+VHS-player / mixing-desk style as v0.2.
 
 ## Run it
 
@@ -27,28 +28,70 @@ npm run typecheck  # tsc --noEmit
 ```
 
 > `npm run dist` on one OS only builds that OS's installer. For all
-> three, use GitHub Actions with `macos-latest`, `windows-latest` and
-> `ubuntu-latest` runners (not set up yet in v0.1).
+> three, use the GitHub Actions release workflow (see Releases below).
+
+## Releases
+
+GitHub Actions builds and publishes installers automatically:
+
+- **CI** (`.github/workflows/ci.yml`): on every push to `main` and on pull
+  requests — `npm ci`, `npm run typecheck`, `npm run build`. No release.
+- **Release** (`.github/workflows/release.yml`): on a push of a `v*` tag,
+  or manually from the Actions tab (Run workflow, enter the tag). Builds
+  on `macos-latest`, `windows-latest` and `ubuntu-latest` and uploads the
+  installers to the GitHub Release for that tag.
+
+To cut a release:
+
+```bash
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+Use the same version as `package.json` — the tag is the release name,
+the version in `package.json` is what goes in the installer filenames.
+
+| OS | Artefact | Notes |
+|---|---|---|
+| macOS | `BTVJ-<version>-arm64.dmg` | Apple Silicon build. **Unsigned** — Gatekeeper will warn; right-click → Open the first time. |
+| Windows | `BTVJ Setup <version>.exe` | NSIS installer. **Unsigned** — Windows SmartScreen will warn. |
+| Linux | `BTVJ-<version>.AppImage` | `chmod +x` and run. |
+
+No code signing is set up — all three builds are unsigned, by design
+for now.
+
+The release workflow builds the `ndi-bridge` Rust helper first
+(`cargo build --release`), so packaged apps include it. Locally,
+`npm run dist` still works without the helper built — electron-builder
+only warns that `crates/ndi-bridge/target/release` doesn't exist and
+carries on, and the app reports "not built yet" if you toggle NDI.
+To include it in a local build, build it first:
+
+```bash
+cargo build --release --manifest-path crates/ndi-bridge/Cargo.toml
+```
 
 ## Architecture
 
 ```
 BTVJ (Electron app)
 ├── Control window (primary display)     src/renderer/App.tsx
+│   ├── Decks A/B: shader, video clip or live camera per deck, each
+│   │   with its own pedal chain; crossfader + deck levels
+│   ├── Preview: mix canvas + a thumbnail canvas per deck
+│   ├── Scenes / cue list: save + fire looks, autopilot, MIDI notes
+│   ├── Tap BPM: tap clock overrides mic beat; back to audio
+│   ├── Text overlay (VHS OSD) + recording the mix to WebM
 │   ├── Parameters: speed, hue, scale, brightness, strobe
-│   ├── Preview canvas (same GLSL shader as the output)
-│   ├── Shader panel: built-in or an installed ISF shader, with its
-│   │   inputs as sliders (MIDI-learnable)
 │   ├── Shader Library panel: Ghost Arcade catalog, search/filter,
 │   │   Install to the userData shaders folder
-│   ├── Pedalboard: reorderable chain of pedal emulations
 │   ├── Sound reactive: mic -> AnalyserNode -> bass/mid/treble/level/beat
-│   └── MIDI: Web MIDI in, MIDI Learn, CC -> parameter, saved to localStorage
+│   └── MIDI: Web MIDI in, MIDI Learn (CC + note-on), saved to localStorage
 ├── Output window (external display)     same renderer, #output
 │   └── Fullscreen, frameless, on the non-primary display if one exists,
-│       else primary. Receives params + audio levels + the active shader
-│       + the pedal chain from the control window every animation frame,
-│       relayed through the main process.
+│       else primary. Receives both decks + crossfader + overlay from
+│       the control window every animation frame, relayed through the
+│       main process. Opens clips/camera itself for its own render.
 ├── Main process                          src/main/main.ts
 │   ├── screen.getAllDisplays() — picks external display, creates the
 │   │   output window at its bounds, fullscreen.
@@ -56,14 +99,21 @@ BTVJ (Electron app)
 │   │   toggle-output-fullscreen / visual-state relay.
 │   ├── IPC: shaders-list / shaders-load / shaders-install /
 │   │   shaders-uninstall / shaders-dir (see below).
+│   ├── IPC: pick-video-file (dialog) / save-recording (dialog + write).
 │   └── Spawns/manages the ndi-bridge helper (see below).
 ├── Visuals                               src/renderer/visuals.ts
 │   ├── Built-in kaleidoscope plasma shader.
 │   ├── ISF shaders: parsed by isf.ts, adapted to WebGL2 ES 3.00,
-│   │   compiled at runtime. Rendered into a scene texture.
-│   └── Pedalboard post pass (GLSL): the chain runs in order on the
-│       scene texture, with a ping-pong feedback texture for the
-│       delay pedal, then a copy pass draws it to the canvas.
+│   │   compiled at runtime (per-shader program cache, so two decks
+│   │   can run two different ISF shaders). Rendered into a per-deck
+│   │   scene texture.
+│   ├── Video decks: the clip/camera frame is uploaded into the
+│   │   deck's scene texture (cover-fit) every frame.
+│   ├── Pedalboard post pass (GLSL): each deck's chain runs in order
+│   │   on its own scene texture, with a ping-pong feedback texture
+│   │   for the delay pedal.
+│   └── Mix pass: crossfade between the two post-processed decks
+│       (× deck levels) to the canvas.
 └── ndi-bridge (Rust helper, separate process)  crates/ndi-bridge/
     └── Takes Syphon (Mac) / Spout (Windows) and pushes NDI over the
         network. Electron spawns it on demand and kills it on quit.
@@ -86,6 +136,11 @@ a knob/fader — that CC is bound to the parameter and saved to
 the parameter. The last MIDI message received is shown in the MIDI panel.
 MIDI Learn also works on ISF shader inputs (keyed `isf:<shaderId>:<input>`)
 and on pedal knobs and wet/dry (keyed `pedal:<pedalId>:<param>`).
+v0.3 adds note-on: hitting a pad/note fires scene targets
+(`scene:<id>`, `scene:next`, `scene:prev`, `overlay:toggle`), stored
+separately in `localStorage` (`btvj.midiNotes`). CCs can fire those
+targets too (value > 0.5 counts as a hit), and the crossfader is
+learnable as `crossfade`.
 
 ## Ghost Arcade shader library (v0.2)
 
@@ -199,6 +254,101 @@ hooks in `App.tsx`, no logic changes):
 
 No webfonts, images or new dependencies — monospace stack only, CSS only.
 
+## A/B decks, scenes, tempo, video, overlays, recording (v0.3)
+
+### Decks + crossfader
+
+Two decks, A and B. Each deck has its own source and its own pedal
+chain; the global mixer parameters (speed/hue/scale/brightness/
+strobe) are shared. The **crossfader** (0 = A only, 1 = B only, in
+the Preview panel, MIDI-learnable as `crossfade`) blends them, and
+each deck has its own level slider. The preview shows the mix large
+plus a thumbnail of each deck.
+
+A deck's source is one of:
+
+- **Shader** — the built-in kaleidoscope or an installed ISF shader,
+  with its inputs as sliders (as in v0.2).
+- **Video clip** — pick a local video file (Electron file dialog;
+  `.mp4` / `.mov` / `.webm` / `.mkv` / `.avi` / `.m4v`). It loops,
+  muted, and runs through the deck's pedals. The output window loads
+  the same file path and its clock is nudged towards the control
+  window's every ~30 frames, so the two stay roughly in sync.
+- **Live camera** — `getUserMedia` video into the deck, also through
+  its pedals.
+
+Signal path per deck: source → scene texture → that deck's pedal
+post pass → mix pass (crossfade × deck levels) → canvas. Identical
+in the preview and the output window.
+
+### Scenes / cue list
+
+A **scene** saves the full look: both decks (source, shader, clip,
+pedals), the global parameters, the crossfader position, the ISF
+input values and the text overlay. Save the current look with a
+name, fire scenes from the list, or step Prev / Next. Scenes persist
+in `localStorage` (`btvj.scenes`).
+
+MIDI: each scene has a **Learn** button — hit a pad/note (or move a
+knob) to bind it. Prev / Next are learnable the same way
+(`scene:prev`, `scene:next`). Notes are stored separately
+(`btvj.midiNotes`); a CC over 0.5 also counts as a hit.
+
+### Autopilot
+
+When on, BTVJ advances to the next scene automatically every N bars
+(1/2/4/8/16, default 4) at the tap BPM. With no BPM set it uses
+4 seconds per bar as a fallback. Off by default.
+
+### Tap BPM
+
+Tap the **TAP** button on the beat — the BPM is the median of the
+last few tap intervals. While the tap clock is on, the shader's beat
+pulse follows your taps instead of the mic beat detection. **Back
+to audio** returns to mic beat detection. No Ableton Link (not
+approved for v0.3).
+
+### Text overlays
+
+One overlay line in VHS OSD style over the output and the preview:
+editable text, five positions (corners + centre), size slider,
+show/hide toggle. The toggle is MIDI-learnable (`overlay:toggle` —
+pad/note or CC).
+
+### Recording
+
+**Record mix** captures the preview canvas — the identical mix to
+the output window — with `MediaRecorder` and saves a **.webm** file
+(VP9/VP8) via a Save dialog in the Electron app (or a download in a
+browser tab). A REC indicator + elapsed time show while recording.
+
+Limits, stated honestly:
+
+- **WebM only, not MP4** — Chromium's MediaRecorder has no MP4
+  encoder. Convert with ffmpeg afterwards if you need MP4.
+- **The whole take is held in memory until you stop**, then written
+  in one go — keep takes reasonable.
+- Recording the preview canvas (not the output window's canvas) is
+  deliberate: it is the same mix, and it works even with no second
+  display attached.
+
+### v0.3 limits
+
+- **Video clips** play from the file path, so moving/renaming the
+  file breaks a saved deck or scene until you re-pick it. In a plain
+  browser tab a clip is an object URL and only works in the control
+  window (there is no output window there).
+- **Live camera is opened twice** — once by the control window and
+  once by the output window. Most systems allow that; if yours does
+  not, the output deck stays black on camera and the control preview
+  keeps working. Use a clip or a shader for that deck instead.
+- **Clip sync is approximate**: the output window nudges its clip
+  towards the control clock when it has drifted more than ~0.5 s.
+  It is not frame-accurate.
+- **Scenes do not store the clip file's contents**, only its path.
+- **No Ableton Link, no Art-Net/DMX out, no phone remote** — none of
+  those were approved for v0.3.
+
 ## What works / what is stubbed
 
 | Feature | v0.2 status |
@@ -210,7 +360,13 @@ No webfonts, images or new dependencies — monospace stack only, CSS only.
 | MIDI input list, MIDI Learn, CC → parameter, saved mappings, last-message display | Works (needs a MIDI device; Web MIDI). Learn also covers ISF inputs and pedal knobs/wet. |
 | Ghost Arcade library browser + Install | Works (needs network to fetch the catalog; offline shows a retry). Catalog provides no thumbnails. |
 | ISF loader (float/bool/color/point2D/event/audio inputs) | Works. Verified against real Ghost Arcade shaders (see below). Generator shaders only; no image inputs, no Shadertoy, no multi-pass. |
-| Pedalboard (8 pedals, reorder, bypass, wet/dry, MIDI Learn) | Works. GLSL post pass + JS compressor envelope. |
+| Pedalboard (8 pedals, reorder, bypass, wet/dry, MIDI Learn) | Works. GLSL post pass + JS compressor envelope. Now per deck. |
+| A/B decks + crossfader (MIDI-learnable) | Works. Two shader/clip/camera decks, per-deck pedals, mix preview + thumbnails. |
+| Scenes / cue list + autopilot | Works. Save/fire/prev/next, MIDI note + CC learn, autopilot every N bars at tap BPM. |
+| Tap BPM | Works. Median of last taps; overrides mic beat; back to audio. No Ableton Link. |
+| Video clips + live camera | Works in code; clip/camera need real files and a real camera to verify (see below). |
+| Text overlay | Works. One OSD line, 5 positions, size, MIDI toggle. |
+| Recording (WebM) | Works in code; the Save-dialog round trip is not verified in the sandbox (see below). |
 | Syphon (Mac) / Spout (Windows) output | **Stub.** Toggle is recorded, does nothing yet. Real output will use `@napolab/texture-bridge` (Electron 40+ shared textures). |
 | NDI output | **Stub.** `crates/ndi-bridge` is a Rust program that parses `--syphon-source` / `--ndi-name`, prints a TODO and parks. Electron will spawn it if the binary exists (`cargo build --release -p ndi-bridge`), otherwise it reports “not built yet”. Real sending needs the NDI SDK / `grafton-ndi` plus a Syphon/Spout client. |
 | NDI on Linux | SDK send/receive works (x86_64 + ARM64, Ubuntu 20.04+), but there is no official NDI Tools pack, no Syphon/Spout, and discovery needs Avahi. The Linux helper will need raw frames from Electron instead of Syphon/Spout. |
@@ -245,12 +401,16 @@ btvj/
 │   ├── main/ndiBridge.ts   # find/spawn/kill the ndi-bridge binary
 │   ├── preload/preload.ts  # contextBridge: window.btvj
 │   └── renderer/           # React control UI + output view
-│       ├── App.tsx         # control + output views, wiring, pedalboard UI
-│       ├── visuals.ts      # WebGL2 shaders + pedalboard post pass
+│       ├── App.tsx         # control + output views, decks, scenes, wiring
+│       ├── visuals.ts      # WebGL2 shaders, video decks, pedal post, mix pass
 │       ├── isf.ts          # ISF parser + WebGL2 ES 3.00 adapter
 │       ├── pedals.ts       # pedal defs, knobs, JS compressor envelope
+│       ├── decks.ts        # deck configs, scenes, overlay, persistence
+│       ├── tempo.ts        # tap BPM clock
+│       ├── video.ts        # clip/camera video elements per deck
+│       ├── recording.ts    # MediaRecorder mix capture -> .webm
 │       ├── shaderLibrary.ts# Ghost Arcade catalog fetch
 │       ├── audio.ts        # mic AnalyserNode hook
-│       └── midi.ts         # Web MIDI + MIDI Learn hook
+│       └── midi.ts         # Web MIDI + MIDI Learn (CC + note-on) hook
 └── crates/ndi-bridge/      # Rust helper stub (Cargo.toml, src/main.rs)
 ```

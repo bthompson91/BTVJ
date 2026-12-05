@@ -8,6 +8,7 @@ export type MidiMessage = {
 }
 
 const STORAGE_KEY = 'btvj.midiMap'
+const NOTE_STORAGE_KEY = 'btvj.midiNotes'
 
 function loadMap(): Record<number, string> {
   try {
@@ -24,6 +25,21 @@ function loadMap(): Record<number, string> {
   }
 }
 
+function loadNoteMap(): Record<number, string> {
+  try {
+    const raw = localStorage.getItem(NOTE_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as Record<string, string>
+    const out: Record<number, string> = {}
+    for (const [note, key] of Object.entries(parsed)) {
+      out[Number(note)] = key
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
 /**
  * Web MIDI: list inputs, select one, MIDI Learn.
  * Click a parameter's Learn button, then move a knob/fader — the CC
@@ -32,21 +48,35 @@ function loadMap(): Record<number, string> {
  * ISF input key "isf:<shaderId>:<inputName>". After that, moving the
  * knob live-adjusts the target (0..127 maps onto the target's
  * min..max range, via the onCc callback).
+ * Note-on (v0.3): scene triggers. Hitting a pad/note while a scene
+ * Learn button is waiting binds that note to the scene target
+ * ("scene:<id>", "scene:next", "scene:prev", "overlay:toggle") and
+ * saves it to localStorage (btvj.midiNotes). A bound note fires the
+ * target at full value (via onNote); CCs can also fire scene targets
+ * (value > 0.5 counts as a hit).
  */
-export function useMidi(onCc: (target: string, normalised: number) => void) {
+export function useMidi(
+  onCc: (target: string, normalised: number) => void,
+  onNote?: (target: string, velocity: number) => void,
+) {
   const [supported, setSupported] = useState(true)
   const [inputs, setInputs] = useState<{ id: string; name: string }[]>([])
   const [selectedId, setSelectedId] = useState<string>('')
   const [lastMessage, setLastMessage] = useState<MidiMessage | null>(null)
   const [learnTarget, setLearnTarget] = useState<string | null>(null)
   const [mappings, setMappings] = useState<Record<number, string>>(loadMap)
+  const [noteMappings, setNoteMappings] = useState<Record<number, string>>(loadNoteMap)
 
   const onCcRef = useRef(onCc)
   onCcRef.current = onCc
+  const onNoteRef = useRef(onNote)
+  onNoteRef.current = onNote
   const learnTargetRef = useRef<string | null>(null)
   learnTargetRef.current = learnTarget
   const mappingsRef = useRef(mappings)
   mappingsRef.current = mappings
+  const noteMappingsRef = useRef(noteMappings)
+  noteMappingsRef.current = noteMappings
   const selectedIdRef = useRef('')
   selectedIdRef.current = selectedId
   const accessRef = useRef<MIDIAccess | null>(null)
@@ -84,8 +114,31 @@ export function useMidi(onCc: (target: string, normalised: number) => void) {
             const data = ev.data
             if (!data || data.length < 3) return
             const [status, cc, value] = data
-            if ((status & 0xf0) !== 0xb0) return // control change only
             const channel = (status & 0x0f) + 1
+            const kind = status & 0xf0
+            if (kind === 0x90 && value > 0) {
+              // Note on: scene trigger (or Learn binding).
+              setLastMessage({
+                input: input.name ?? 'MIDI',
+                channel,
+                cc,
+                value,
+                time: new Date().toLocaleTimeString(),
+              })
+              const target = learnTargetRef.current
+              if (target) {
+                const next = { ...noteMappingsRef.current, [cc]: target }
+                noteMappingsRef.current = next
+                setNoteMappings(next)
+                localStorage.setItem(NOTE_STORAGE_KEY, JSON.stringify(next))
+                setLearnTarget(null)
+                return
+              }
+              const noteTarget = noteMappingsRef.current[cc]
+              if (noteTarget) onNoteRef.current?.(noteTarget, value / 127)
+              return
+            }
+            if (kind !== 0xb0) return // control change only from here
             setLastMessage({
               input: input.name ?? 'MIDI',
               channel,
@@ -123,8 +176,17 @@ export function useMidi(onCc: (target: string, normalised: number) => void) {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
   }, [])
 
+  const clearNoteMapping = useCallback((note: number) => {
+    const next = { ...noteMappingsRef.current }
+    delete next[note]
+    noteMappingsRef.current = next
+    setNoteMappings(next)
+    localStorage.setItem(NOTE_STORAGE_KEY, JSON.stringify(next))
+  }, [])
+
   return {
     supported, inputs, selectedId, setSelectedId,
     lastMessage, learnTarget, setLearnTarget, mappings, clearMapping,
+    noteMappings, clearNoteMapping,
   }
 }

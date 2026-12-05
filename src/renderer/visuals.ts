@@ -12,17 +12,18 @@ import {
 
 // Raw WebGL2 fullscreen-quad GLSL visuals. No Three.js dependency.
 //
-// Signal path (v0.2):
-//   shader (built-in kaleidoscope, or an installed ISF shader)
-//     -> rendered into a scene texture (offscreen FBO)
-//     -> pedalboard post pass (GLSL, GPU): the chain runs in order on
-//        that texture, with a ping-pong feedback texture so the delay
-//        pedal can trail into previous frames
-//     -> copy pass to the canvas
-// Pedals therefore apply identically to the built-in shader and to
-// installed ISF shaders, and identically in the preview and the
-// output window (both windows run the same renderer + the same chain,
-// which the control window sends over in VisualState).
+// Signal path (v0.3 — A/B decks):
+//   deck A: shader (built-in / ISF) | video clip | live camera
+//     -> rendered into deck A's scene texture
+//     -> deck A's pedalboard post pass (GLSL, GPU), ping-pong
+//        feedback texture so the delay pedal can trail
+//   deck B: same, into deck B's textures
+//   -> mix pass: crossfade between the two post-processed decks
+//     -> canvas
+// Pedals therefore apply identically to shaders, clips and camera,
+// and identically in the preview and the output window (both windows
+// run the same renderer; the control window sends the deck state
+// over in VisualState every frame).
 // A failed ISF compile throws and leaves the current program
 // untouched, so the caller can fall back to built-in instead of
 // black-screening.
@@ -185,14 +186,42 @@ void main() {
 }
 `
 
-const COPY_FRAG = `#version 300 es
+// Video deck: draw the current frame of a clip / camera into the
+// deck's scene texture (cover-fit, so it fills the frame).
+const VIDEO_FRAG = `#version 300 es
 precision highp float;
 out vec4 outColor;
-uniform sampler2D u_tex;
+uniform sampler2D u_video;
+uniform vec2 u_res;
+uniform vec2 u_videoRes;
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_res;
+  // Cover-fit: scale the video so it fills the frame, cropping the rest.
+  float frameAspect = u_res.x / u_res.y;
+  float videoAspect = u_videoRes.x / max(u_videoRes.y, 1.0);
+  vec2 scale = vec2(1.0);
+  if (frameAspect > videoAspect) scale.y = videoAspect / frameAspect;
+  else scale.x = frameAspect / videoAspect;
+  vec2 vuv = (uv - 0.5) * scale + 0.5;
+  outColor = texture(u_video, vuv);
+}
+`
+
+// Mix pass: crossfade between the two post-processed decks.
+const MIX_FRAG = `#version 300 es
+precision highp float;
+out vec4 outColor;
+uniform sampler2D u_a;
+uniform sampler2D u_b;
+uniform float u_xfade;
+uniform float u_opA;
+uniform float u_opB;
 uniform vec2 u_res;
 void main() {
   vec2 uv = gl_FragCoord.xy / u_res;
-  outColor = texture(u_tex, uv);
+  vec3 a = texture(u_a, uv).rgb * u_opA;
+  vec3 b = texture(u_b, uv).rgb * u_opB;
+  outColor = vec4(mix(a, b, u_xfade), 1.0);
 }
 `
 
@@ -208,30 +237,50 @@ const POST_UNIFORMS = [
   'u_pedalP0', 'u_pedalP1', 'u_pedalP2', 'u_pedalP3',
 ]
 
+export type DeckRenderInput = {
+  kind: 'shader' | 'clip' | 'camera'
+  shaderId: string
+  /** Parsed ISF shader for this deck, or null for the built-in shader. */
+  shader?: IsfShader | null
+  values: Record<string, IsfValue>
+  params: Params
+  audio: AudioLevels
+  time: number
+  /** Live video element for clip/camera decks (null for shader decks). */
+  video: HTMLVideoElement | null
+  pedals: PedalInstance[]
+}
+
+type IsfProgram = {
+  prog: WebGLProgram
+  u: Record<string, WebGLUniformLocation | null>
+}
+
 export class VisualRenderer {
   private gl: WebGL2RenderingContext
   private builtinProg: WebGLProgram
-  private isfProg: WebGLProgram | null = null
+  private builtinU: Record<string, WebGLUniformLocation | null> = {}
   private postProg: WebGLProgram
-  private copyProg: WebGLProgram
-  private prog: WebGLProgram
-  private u: Record<string, WebGLUniformLocation | null> = {}
   private postU: Record<string, WebGLUniformLocation | null> = {}
-  private copyU: Record<string, WebGLUniformLocation | null> = {}
-  private mode: 'builtin' | 'isf' = 'builtin'
-  private isfId: string | null = null
+  private videoProg: WebGLProgram
+  private videoU: Record<string, WebGLUniformLocation | null> = {}
+  private mixProg: WebGLProgram
+  private mixU: Record<string, WebGLUniformLocation | null> = {}
+  private isfCache = new Map<string, IsfProgram>()
   private lastTime = 0
   private frameIndex = 0
   private pedals: PedalInstance[] = []
 
-  // Offscreen targets: scene (shader output) + ping-pong feedback.
+  // Per-deck targets: scene (deck output) + ping-pong feedback.
+  // Index 0 = deck A, 1 = deck B.
   private targetW = 0
   private targetH = 0
-  private sceneTex: WebGLTexture | null = null
-  private sceneFbo: WebGLFramebuffer | null = null
-  private fbTex: (WebGLTexture | null)[] = [null, null]
-  private fbFbo: (WebGLFramebuffer | null)[] = [null, null]
-  private fbWrite = 0
+  private sceneTex: (WebGLTexture | null)[] = [null, null]
+  private sceneFbo: (WebGLFramebuffer | null)[] = [null, null]
+  private fbTex: (WebGLTexture | null)[][] = [[null, null], [null, null]]
+  private fbFbo: (WebGLFramebuffer | null)[][] = [[null, null], [null, null]]
+  private fbWrite = [0, 0]
+  private videoTex: (WebGLTexture | null)[] = [null, null]
 
   constructor(private canvas: HTMLCanvasElement) {
     const gl = canvas.getContext('webgl2', { antialias: false })
@@ -240,9 +289,11 @@ export class VisualRenderer {
 
     this.builtinProg = this.link(VERT, FRAG)
     this.postProg = this.link(VERT, POST_FRAG)
-    this.copyProg = this.link(VERT, COPY_FRAG)
-    this.prog = this.builtinProg
-    this.useProgram(this.builtinProg, BUILTIN_UNIFORMS)
+    this.videoProg = this.link(VERT, VIDEO_FRAG)
+    this.mixProg = this.link(VERT, MIX_FRAG)
+    for (const name of BUILTIN_UNIFORMS) {
+      this.builtinU[name] = gl.getUniformLocation(this.builtinProg, name)
+    }
 
     const buf = gl.createBuffer()
     gl.bindBuffer(gl.ARRAY_BUFFER, buf)
@@ -255,13 +306,15 @@ export class VisualRenderer {
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0)
   }
 
-  get currentShaderId(): string {
-    return this.mode === 'isf' ? this.isfId ?? 'builtin' : 'builtin'
-  }
-
-  /** Pedal chain for the post pass (order matters). */
+  /** Pedal chain for the legacy single-deck render path. */
   setPedals(chain: PedalInstance[]) {
     this.pedals = chain.slice(0, 8)
+  }
+
+  /** Compatibility no-op: deck renders pick their program per draw,
+   *  so there is no global "current shader" to reset any more. */
+  setBuiltin() {
+    /* no-op — kept so v0.2 callers still compile */
   }
 
   private compile(type: number, src: string): WebGLShader {
@@ -295,41 +348,21 @@ export class VisualRenderer {
     return prog
   }
 
-  private useProgram(prog: WebGLProgram, uniformNames: string[]) {
-    const gl = this.gl
-    this.prog = prog
-    this.u = {}
-    for (const name of uniformNames) {
-      this.u[name] = gl.getUniformLocation(prog, name)
-    }
-  }
-
-  /** Switch back to the built-in kaleidoscope shader. */
-  setBuiltin() {
-    if (this.mode === 'builtin') return
-    this.mode = 'builtin'
-    this.isfId = null
-    this.useProgram(this.builtinProg, BUILTIN_UNIFORMS)
-  }
-
-  /**
-   * Compile and switch to an installed ISF shader. Throws with the
-   * compiler log on failure and leaves the current program running,
-   * so the caller can fall back to built-in.
-   */
-  setIsf(shader: IsfShader) {
-    if (this.mode === 'isf' && this.isfId === shader.id) return
+  /** Compile + cache an ISF shader's program by id. Throws on failure. */
+  private isfProgram(shader: IsfShader): IsfProgram {
+    const cached = this.isfCache.get(shader.id)
+    if (cached) return cached
     const prog = this.link(VERT, shader.adapted)
     const names = [
       'TIME', 'TIMEDELTA', 'RENDERSIZE', 'DATE', 'FRAMEINDEX', 'PASSINDEX',
       'u_bass', 'u_mid', 'u_treble', 'u_beat', 'u_level',
       ...shader.inputs.map((i) => i.name),
     ]
-    if (this.isfProg) this.gl.deleteProgram(this.isfProg)
-    this.isfProg = prog
-    this.mode = 'isf'
-    this.isfId = shader.id
-    this.useProgram(prog, names)
+    const u: Record<string, WebGLUniformLocation | null> = {}
+    for (const name of names) u[name] = this.gl.getUniformLocation(prog, name)
+    const entry = { prog, u }
+    this.isfCache.set(shader.id, entry)
+    return entry
   }
 
   private makeTexture(w: number, h: number): WebGLTexture {
@@ -354,22 +387,33 @@ export class VisualRenderer {
   }
 
   private ensureTargets(w: number, h: number) {
-    if (w === this.targetW && h === this.targetH && this.sceneFbo) return
+    if (w === this.targetW && h === this.targetH && this.sceneFbo[0]) return
     const gl = this.gl
-    for (const tex of [this.sceneTex, ...this.fbTex]) if (tex) gl.deleteTexture(tex)
-    for (const fbo of [this.sceneFbo, ...this.fbFbo]) if (fbo) gl.deleteFramebuffer(fbo)
+    const allTex = [...this.sceneTex, ...this.fbTex.flat(), ...this.videoTex]
+    const allFbo = [...this.sceneFbo, ...this.fbFbo.flat()]
+    for (const tex of allTex) if (tex) gl.deleteTexture(tex)
+    for (const fbo of allFbo) if (fbo) gl.deleteFramebuffer(fbo)
     this.targetW = w
     this.targetH = h
-    this.sceneTex = this.makeTexture(w, h)
-    this.sceneFbo = this.makeFbo(this.sceneTex)
-    this.fbTex = [this.makeTexture(w, h), this.makeTexture(w, h)]
-    this.fbFbo = [this.makeFbo(this.fbTex[0]!), this.makeFbo(this.fbTex[1]!)]
+    this.sceneTex = [this.makeTexture(w, h), this.makeTexture(w, h)]
+    this.sceneFbo = [this.makeFbo(this.sceneTex[0]!), this.makeFbo(this.sceneTex[1]!)]
+    this.fbTex = [
+      [this.makeTexture(w, h), this.makeTexture(w, h)],
+      [this.makeTexture(w, h), this.makeTexture(w, h)],
+    ]
+    this.fbFbo = [
+      [this.makeFbo(this.fbTex[0][0]!), this.makeFbo(this.fbTex[0][1]!)],
+      [this.makeFbo(this.fbTex[1][0]!), this.makeFbo(this.fbTex[1][1]!)],
+    ]
+    this.videoTex = [null, null]
     // Start the feedback textures black so the delay pedal has
     // nothing stale to trail on the first frames.
-    for (const fbo of this.fbFbo) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
-      gl.clearColor(0, 0, 0, 1)
-      gl.clear(gl.COLOR_BUFFER_BIT)
+    for (const row of this.fbFbo) {
+      for (const fbo of row) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
+        gl.clearColor(0, 0, 0, 1)
+        gl.clear(gl.COLOR_BUFFER_BIT)
+      }
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null)
   }
@@ -386,21 +430,26 @@ export class VisualRenderer {
     return { w, h }
   }
 
+  /** Index of the deck's just-written post texture (for the mix pass). */
+  private freshIndex(slot: 0 | 1): number {
+    return 1 - this.fbWrite[slot]
+  }
+
   private drawBuiltin(params: Params, audio: AudioLevels, time: number, w: number, h: number) {
     const gl = this.gl
-    if (this.mode !== 'builtin') this.setBuiltin()
-    gl.useProgram(this.prog)
-    gl.uniform1f(this.u.u_time, time)
-    gl.uniform1f(this.u.u_speed, params.speed)
-    gl.uniform1f(this.u.u_hue, params.hue)
-    gl.uniform1f(this.u.u_scale, params.scale)
-    gl.uniform1f(this.u.u_brightness, params.brightness)
-    gl.uniform1f(this.u.u_strobe, params.strobe)
-    gl.uniform1f(this.u.u_bass, audio.bass)
-    gl.uniform1f(this.u.u_mid, audio.mid)
-    gl.uniform1f(this.u.u_treble, audio.treble)
-    gl.uniform1f(this.u.u_beat, audio.beat)
-    gl.uniform2f(this.u.u_res, w, h)
+    gl.useProgram(this.builtinProg)
+    const u = this.builtinU
+    gl.uniform1f(u.u_time, time)
+    gl.uniform1f(u.u_speed, params.speed)
+    gl.uniform1f(u.u_hue, params.hue)
+    gl.uniform1f(u.u_scale, params.scale)
+    gl.uniform1f(u.u_brightness, params.brightness)
+    gl.uniform1f(u.u_strobe, params.strobe)
+    gl.uniform1f(u.u_bass, audio.bass)
+    gl.uniform1f(u.u_mid, audio.mid)
+    gl.uniform1f(u.u_treble, audio.treble)
+    gl.uniform1f(u.u_beat, audio.beat)
+    gl.uniform2f(u.u_res, w, h)
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
   }
 
@@ -413,9 +462,8 @@ export class VisualRenderer {
     h: number,
   ) {
     const gl = this.gl
-    if (this.mode !== 'isf' || this.isfId !== shader.id) {
-      this.setIsf(shader) // throws on compile failure; caller falls back
-    }
+    // Throws on compile failure; caller falls back to built-in.
+    const { prog, u } = this.isfProgram(shader)
     const timeDelta = Math.max(0, time - this.lastTime)
     this.lastTime = time
     this.frameIndex += 1
@@ -427,21 +475,21 @@ export class VisualRenderer {
       now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds(),
     ]
 
-    gl.useProgram(this.prog)
-    gl.uniform1f(this.u.TIME, time)
-    gl.uniform1f(this.u.TIMEDELTA, timeDelta)
-    gl.uniform2f(this.u.RENDERSIZE, w, h)
-    gl.uniform4f(this.u.DATE, date[0], date[1], date[2], date[3])
-    gl.uniform1f(this.u.FRAMEINDEX, this.frameIndex)
-    gl.uniform1f(this.u.PASSINDEX, 0)
-    gl.uniform1f(this.u.u_bass, audio.bass)
-    gl.uniform1f(this.u.u_mid, audio.mid)
-    gl.uniform1f(this.u.u_treble, audio.treble)
-    gl.uniform1f(this.u.u_beat, audio.beat)
-    gl.uniform1f(this.u.u_level, audio.level)
+    gl.useProgram(prog)
+    gl.uniform1f(u.TIME, time)
+    gl.uniform1f(u.TIMEDELTA, timeDelta)
+    gl.uniform2f(u.RENDERSIZE, w, h)
+    gl.uniform4f(u.DATE, date[0], date[1], date[2], date[3])
+    gl.uniform1f(u.FRAMEINDEX, this.frameIndex)
+    gl.uniform1f(u.PASSINDEX, 0)
+    gl.uniform1f(u.u_bass, audio.bass)
+    gl.uniform1f(u.u_mid, audio.mid)
+    gl.uniform1f(u.u_treble, audio.treble)
+    gl.uniform1f(u.u_beat, audio.beat)
+    gl.uniform1f(u.u_level, audio.level)
 
     for (const input of shader.inputs) {
-      const loc = this.u[input.name]
+      const loc = u[input.name]
       if (!loc) continue
       const v = isfInputValue(input, values[input.name], audio)
       switch (input.type) {
@@ -470,11 +518,53 @@ export class VisualRenderer {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
   }
 
-  /** Pedalboard post pass: scene texture -> pedals -> feedback FBO. */
-  private runPost(audio: AudioLevels, time: number, w: number, h: number) {
+  /** Draw the current video frame into the deck's scene texture.
+   *  No usable frame yet (camera still starting, clip loading) —
+   *  the scene stays black instead of erroring. */
+  private drawVideo(slot: 0 | 1, video: HTMLVideoElement, w: number, h: number) {
     const gl = this.gl
-    const read = this.fbWrite === 0 ? 1 : 0
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbFbo[this.fbWrite])
+    if (video.readyState < 2 || video.videoWidth === 0) {
+      gl.clearColor(0, 0, 0, 1)
+      gl.clear(gl.COLOR_BUFFER_BIT)
+      return
+    }
+    let tex = this.videoTex[slot]
+    if (!tex) {
+      tex = gl.createTexture()!
+      gl.bindTexture(gl.TEXTURE_2D, tex)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+      this.videoTex[slot] = tex
+    }
+    gl.bindTexture(gl.TEXTURE_2D, tex)
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true)
+    try {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video)
+    } catch {
+      return // video frame not uploadable this frame — keep the last one
+    }
+    gl.useProgram(this.videoProg)
+    if (!this.videoU.u_video) {
+      this.videoU.u_video = gl.getUniformLocation(this.videoProg, 'u_video')
+      this.videoU.u_res = gl.getUniformLocation(this.videoProg, 'u_res')
+      this.videoU.u_videoRes = gl.getUniformLocation(this.videoProg, 'u_videoRes')
+    }
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, tex)
+    gl.uniform1i(this.videoU.u_video, 0)
+    gl.uniform2f(this.videoU.u_res, w, h)
+    gl.uniform2f(this.videoU.u_videoRes, video.videoWidth, video.videoHeight)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+  }
+
+  /** Pedalboard post pass for one deck: scene texture -> pedals ->
+   *  that deck's feedback texture. */
+  private runPost(slot: 0 | 1, pedals: PedalInstance[], audio: AudioLevels, time: number, w: number, h: number) {
+    const gl = this.gl
+    const read = this.fbWrite[slot] === 0 ? 1 : 0
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbFbo[slot][this.fbWrite[slot]])
     gl.viewport(0, 0, w, h)
     gl.useProgram(this.postProg)
     if (!this.postU.u_scene) {
@@ -485,10 +575,10 @@ export class VisualRenderer {
       }
     }
     gl.activeTexture(gl.TEXTURE0)
-    gl.bindTexture(gl.TEXTURE_2D, this.sceneTex)
+    gl.bindTexture(gl.TEXTURE_2D, this.sceneTex[slot])
     gl.uniform1i(this.postU.u_scene, 0)
     gl.activeTexture(gl.TEXTURE1)
-    gl.bindTexture(gl.TEXTURE_2D, this.fbTex[read])
+    gl.bindTexture(gl.TEXTURE_2D, this.fbTex[slot][read])
     gl.uniform1i(this.postU.u_feedback, 1)
     gl.uniform1f(this.postU.u_time, time)
     gl.uniform2f(this.postU.u_res, w, h)
@@ -505,8 +595,7 @@ export class VisualRenderer {
     const p1 = new Float32Array(8)
     const p2 = new Float32Array(8)
     const p3 = new Float32Array(8)
-    this.pedals.forEach((pedal, i) => {
-      if (i >= 8) return
+    pedals.slice(0, 8).forEach((pedal, i) => {
       const [a, b, c, d] = pedalKnobValues(pedal)
       type[i] = PEDAL_TYPE_ID[pedal.type]
       on[i] = pedal.enabled ? 1 : 0
@@ -524,44 +613,85 @@ export class VisualRenderer {
     gl.uniform1fv(this.postU.u_pedalP2, p2)
     gl.uniform1fv(this.postU.u_pedalP3, p3)
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-
-    // Copy the post-processed frame to the screen.
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
-    gl.viewport(0, 0, w, h)
-    gl.useProgram(this.copyProg)
-    if (!this.copyU.u_tex) {
-      this.copyU.u_tex = gl.getUniformLocation(this.copyProg, 'u_tex')
-      this.copyU.u_res = gl.getUniformLocation(this.copyProg, 'u_res')
-    }
-    gl.activeTexture(gl.TEXTURE0)
-    gl.bindTexture(gl.TEXTURE_2D, this.fbTex[this.fbWrite])
-    gl.uniform1i(this.copyU.u_tex, 0)
-    gl.uniform2f(this.copyU.u_res, w, h)
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-
-    this.fbWrite = read
+    this.fbWrite[slot] = read
   }
 
-  render(params: Params, audio: AudioLevels, time: number) {
+  /**
+   * Render one deck (shader, clip or camera) into its slot textures.
+   * Throws on ISF compile failure — the caller falls back to the
+   * built-in shader for that deck.
+   */
+  renderDeck(slot: 0 | 1, input: DeckRenderInput) {
     const gl = this.gl
     const { w, h } = this.sizeCanvas()
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo[slot])
     gl.viewport(0, 0, w, h)
-    this.drawBuiltin(params, audio, time, w, h)
-    this.runPost(audio, time, w, h)
+    if (input.kind === 'shader') {
+      if (input.shader) this.drawIsf(input.shader, input.values, input.audio, input.time, w, h)
+      else this.drawBuiltin(input.params, input.audio, input.time, w, h)
+    } else if (input.video) {
+      this.drawVideo(slot, input.video, w, h)
+    } else {
+      gl.clearColor(0, 0, 0, 1)
+      gl.clear(gl.COLOR_BUFFER_BIT)
+    }
+    this.runPost(slot, input.pedals, input.audio, input.time, w, h)
   }
 
+  /**
+   * Mix the two rendered decks to the screen. xfade 0 = deck A only,
+   * 1 = deck B only. Deck opacities scale each side before the mix.
+   */
+  presentMix(xfade: number, opacityA: number, opacityB: number) {
+    const gl = this.gl
+    const { w, h } = this.sizeCanvas()
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.viewport(0, 0, w, h)
+    gl.useProgram(this.mixProg)
+    if (!this.mixU.u_a) {
+      this.mixU.u_a = gl.getUniformLocation(this.mixProg, 'u_a')
+      this.mixU.u_b = gl.getUniformLocation(this.mixProg, 'u_b')
+      this.mixU.u_xfade = gl.getUniformLocation(this.mixProg, 'u_xfade')
+      this.mixU.u_opA = gl.getUniformLocation(this.mixProg, 'u_opA')
+      this.mixU.u_opB = gl.getUniformLocation(this.mixProg, 'u_opB')
+      this.mixU.u_res = gl.getUniformLocation(this.mixProg, 'u_res')
+    }
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, this.fbTex[0][this.freshIndex(0)])
+    gl.uniform1i(this.mixU.u_a, 0)
+    gl.activeTexture(gl.TEXTURE1)
+    gl.bindTexture(gl.TEXTURE_2D, this.fbTex[1][this.freshIndex(1)])
+    gl.uniform1i(this.mixU.u_b, 1)
+    gl.uniform1f(this.mixU.u_xfade, xfade)
+    gl.uniform1f(this.mixU.u_opA, opacityA)
+    gl.uniform1f(this.mixU.u_opB, opacityB)
+    gl.uniform2f(this.mixU.u_res, w, h)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+  }
+
+  /** Legacy single-deck render (built-in shader) — kept for the deck
+   *  thumbnail canvases and v0.2 callers. */
+  render(params: Params, audio: AudioLevels, time: number) {
+    this.renderDeck(0, {
+      kind: 'shader', shaderId: 'builtin', shader: null,
+      values: {}, params, audio, time, video: null, pedals: this.pedals,
+    })
+    this.presentMix(0, 1, 0)
+  }
+
+  /** Legacy single-deck ISF render — kept for the deck thumbnails. */
   renderIsf(
     shader: IsfShader,
     values: Record<string, IsfValue>,
     audio: AudioLevels,
     time: number,
   ) {
-    const gl = this.gl
-    const { w, h } = this.sizeCanvas()
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo)
-    gl.viewport(0, 0, w, h)
-    this.drawIsf(shader, values, audio, time, w, h)
-    this.runPost(audio, time, w, h)
+    this.renderDeck(0, {
+      kind: 'shader', shaderId: shader.id, shader,
+      values, params: {
+        speed: 1, hue: 0.5, scale: 1, brightness: 1, strobe: 0,
+      }, audio, time, video: null, pedals: this.pedals,
+    })
+    this.presentMix(0, 1, 0)
   }
 }

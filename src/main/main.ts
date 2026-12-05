@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { app, BrowserWindow, ipcMain, screen } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, screen } from 'electron'
 import { ndiBridgeStatus, startNdiBridge, stopNdiBridge } from './ndiBridge'
 import { parseIsf, type IsfInput } from '../renderer/isf'
 
@@ -249,6 +249,33 @@ app.whenReady().then(() => {
     ensureShadersDir()
     fs.writeFileSync(path.join(shadersDir(), file), source, 'utf8')
     return metaFor(file, source)
+  })
+
+  // --- Video clips + recording (v0.3) ---
+  ipcMain.handle('btvj:pick-video-file', async () => {
+    const res = await dialog.showOpenDialog({
+      properties: ['openFile'],
+      filters: [
+        {
+          name: 'Video',
+          extensions: ['mp4', 'mov', 'webm', 'mkv', 'avi', 'm4v'],
+        },
+        { name: 'All files', extensions: ['*'] },
+      ],
+    })
+    if (res.canceled || res.filePaths.length === 0) return null
+    const file = res.filePaths[0]
+    return { path: file, name: path.basename(file) }
+  })
+  ipcMain.handle('btvj:save-recording', async (_e, filename: string, data: ArrayBuffer) => {
+    const safe = path.basename(String(filename || 'btvj.webm')).replace(/[^\w.-]/g, '_')
+    const res = await dialog.showSaveDialog({
+      defaultPath: safe,
+      filters: [{ name: 'WebM video', extensions: ['webm'] }],
+    })
+    if (res.canceled || !res.filePath) return { saved: false }
+    fs.writeFileSync(res.filePath, Buffer.from(data))
+    return { saved: true, path: res.filePath }
   })
 
   // --- Syphon/Spout (stub) ---
