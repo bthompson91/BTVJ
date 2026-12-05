@@ -16,12 +16,35 @@ const BANDS = {
  * Bass drives scale/beat, treble drives hue, overall level drives
  * brightness — the wiring itself lives in App.tsx / the shader.
  */
+const SENS_KEY = 'btvj.audioSensitivity'
+const SMOOTH_KEY = 'btvj.audioSmoothing'
+const DEVICE_KEY = 'btvj.audioDeviceId'
+
+function loadNumber(key: string, fallback: number): number {
+  try {
+    const v = Number(localStorage.getItem(key) ?? '')
+    return Number.isFinite(v) ? v : fallback
+  } catch {
+    return fallback
+  }
+}
+
 export function useAudioAnalyser() {
   const [micStatus, setMicStatus] = useState<MicStatus>('off')
   const [micError, setMicError] = useState('')
-  const [sensitivity, setSensitivity] = useState(1)
-  const [smoothing, setSmoothing] = useState(0.5)
+  // v0.4: sensitivity/smoothing are settings — persisted, not reset
+  // on every launch.
+  const [sensitivity, setSensitivityState] = useState(() => loadNumber(SENS_KEY, 1))
+  const [smoothing, setSmoothingState] = useState(() => loadNumber(SMOOTH_KEY, 0.5))
   const [meter, setMeter] = useState<AudioLevels>(DEFAULT_AUDIO)
+  const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
+  const [deviceId, setDeviceIdState] = useState<string>(() => {
+    try {
+      return localStorage.getItem(DEVICE_KEY) ?? ''
+    } catch {
+      return ''
+    }
+  })
 
   const levelsRef = useRef<AudioLevels>({ ...DEFAULT_AUDIO })
   const sensitivityRef = useRef(sensitivity)
@@ -81,6 +104,71 @@ export function useAudioAnalyser() {
     return () => cancelAnimationFrame(rafRef.current)
   }, [])
 
+  const setSensitivity = useCallback((v: number) => {
+    setSensitivityState(v)
+    try {
+      localStorage.setItem(SENS_KEY, String(v))
+    } catch {
+      /* ignore */
+    }
+  }, [])
+
+  const setSmoothing = useCallback((v: number) => {
+    setSmoothingState(v)
+    try {
+      localStorage.setItem(SMOOTH_KEY, String(v))
+    } catch {
+      /* ignore */
+    }
+  }, [])
+
+  // List audio inputs (labels appear once mic permission is granted).
+  const refreshDevices = useCallback(async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return
+    try {
+      const list = await navigator.mediaDevices.enumerateDevices()
+      setDevices(list.filter((d) => d.kind === 'audioinput'))
+    } catch {
+      /* ignore */
+    }
+  }, [])
+
+  useEffect(() => {
+    void refreshDevices()
+    if (navigator.mediaDevices) {
+      navigator.mediaDevices.addEventListener('devicechange', refreshDevices)
+      return () =>
+        navigator.mediaDevices.removeEventListener('devicechange', refreshDevices)
+    }
+    return undefined
+  }, [refreshDevices])
+
+  const stopMicRef = useRef<() => void>(() => undefined)
+
+  const setAudioDevice = useCallback(
+    (id: string) => {
+      setDeviceIdState(id)
+      try {
+        localStorage.setItem(DEVICE_KEY, id)
+      } catch {
+        /* ignore */
+      }
+      // Changing the input takes effect immediately: restart the mic
+      // on the new device if it was running.
+      if (micStatus === 'on') {
+        stopMicRef.current()
+        // startMic reads deviceId from a ref (see below).
+        deviceIdRef.current = id
+        void startMicRef.current()
+      }
+    },
+    [micStatus],
+  )
+
+  const deviceIdRef = useRef(deviceId)
+  deviceIdRef.current = deviceId
+  const startMicRef = useRef<() => Promise<void>>(async () => undefined)
+
   const startMic = useCallback(async () => {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       setMicStatus('unavailable')
@@ -90,7 +178,13 @@ export function useAudioAnalyser() {
     setMicStatus('starting')
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: false, noiseSuppression: false },
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          ...(deviceIdRef.current
+            ? { deviceId: { exact: deviceIdRef.current } }
+            : {}),
+        },
       })
       const ctx = new AudioContext()
       const src = ctx.createMediaStreamSource(stream)
@@ -102,6 +196,7 @@ export function useAudioAnalyser() {
       analyserRef.current = analyser
       streamRef.current = stream
       setMicStatus('on')
+      void refreshDevices() // device labels appear once permission is granted
     } catch (err) {
       const name = err instanceof DOMException ? err.name : 'error'
       setMicStatus(name === 'NotAllowedError' ? 'denied' : 'error')
@@ -124,9 +219,13 @@ export function useAudioAnalyser() {
     setMicStatus('off')
   }, [])
 
+  // Keep the refs used by setAudioDevice pointing at the live fns.
+  startMicRef.current = startMic
+  stopMicRef.current = stopMic
+
   return {
     micStatus, micError, meter, levelsRef,
     sensitivity, setSensitivity, smoothing, setSmoothing,
-    startMic, stopMic,
+    startMic, stopMic, devices, deviceId, setAudioDevice, refreshDevices,
   }
 }

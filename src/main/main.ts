@@ -92,8 +92,9 @@ export function pickOutputDisplay(): Electron.Display {
 
 function createControlWindow() {
   controlWindow = new BrowserWindow({
-    width: 1180,
-    height: 820,
+    // v0.4: 16:9 by default — the control UI is laid out for 1280×720.
+    width: 1280,
+    height: 720,
     title: 'BTVJ — Control',
     webPreferences: {
       preload: path.join(__dirname, '..', 'preload', 'preload.js'),

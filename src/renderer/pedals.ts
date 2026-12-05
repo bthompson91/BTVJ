@@ -29,6 +29,20 @@
 //               (the JS envelope follower does the audio-side work;
 //                the GLSL stage compresses the picture's luminance)
 //
+// v0.4 — VIDEO FX pedals (ids 9-17). Same chain, same post pass,
+// same UI (add / bypass / wet-dry / knobs / MIDI Learn / persist).
+// They are picture effects, not audio DSP, so each def carries
+// kind: 'video' and the pedal label shows a VIDEO FX tag.
+//   vhs:        horizontal tracking jitter + dropout bands + noise
+//   chroma:     RGB channel shift (red/blue pulled apart)
+//   blur:       9-tap box blur, amount = blur radius
+//   pixelate:   UV quantise into blocks (colour untouched)
+//   posterize:  quantise colour levels (no UV change)
+//   invert:     1 - colour (wet/dry gives partial invert)
+//   vignette:   darkened corners, amount = strength
+//   scanlines:  CRT scanlines + flicker + slight barrel curve
+//   huesat:     hue rotation + saturation boost/cut (YIQ matrix)
+//
 // A pedal's knobs are p0/p1/p2 in the post shader. "wet" is the
 // per-pedal mix (0 = bypassed signal, 1 = fully effected); "enabled"
 // is the bypass toggle. Chain order is the order in the array.
@@ -42,6 +56,18 @@ export type PedalType =
   | 'flanger'
   | 'phaser'
   | 'compressor'
+  | 'vhs'
+  | 'chroma'
+  | 'blur'
+  | 'pixelate'
+  | 'posterize'
+  | 'invert'
+  | 'vignette'
+  | 'scanlines'
+  | 'huesat'
+
+/** Audio DSP emulations vs picture (video FX) pedals. */
+export type PedalKind = 'audio' | 'video'
 
 export type PedalKnobDef = {
   key: string
@@ -54,6 +80,7 @@ export type PedalKnobDef = {
 
 export type PedalDef = {
   type: PedalType
+  kind: PedalKind
   label: string
   description: string
   knobs: PedalKnobDef[]
@@ -70,6 +97,7 @@ export type PedalInstance = {
 export const PEDAL_DEFS: PedalDef[] = [
   {
     type: 'distortion',
+    kind: 'audio',
     label: 'Distortion',
     description: 'Hard tanh soft-clip on colour. Drive = clip amount, Tone = bright/dark.',
     knobs: [
@@ -79,6 +107,7 @@ export const PEDAL_DEFS: PedalDef[] = [
   },
   {
     type: 'overdrive',
+    kind: 'audio',
     label: 'Overdrive',
     description: 'Gentle tanh clip — warmer and quieter than distortion.',
     knobs: [
@@ -88,6 +117,7 @@ export const PEDAL_DEFS: PedalDef[] = [
   },
   {
     type: 'bitcrusher',
+    kind: 'audio',
     label: 'Bitcrusher',
     description: 'Quantises colour levels and holds pixels in blocks.',
     knobs: [
@@ -97,6 +127,7 @@ export const PEDAL_DEFS: PedalDef[] = [
   },
   {
     type: 'delay',
+    kind: 'audio',
     label: 'Delay',
     description: 'Feedback trails — the picture echoes into itself.',
     knobs: [
@@ -106,6 +137,7 @@ export const PEDAL_DEFS: PedalDef[] = [
   },
   {
     type: 'chorus',
+    kind: 'audio',
     label: 'Chorus',
     description: 'Two detuned copies shimmering against the original.',
     knobs: [
@@ -115,6 +147,7 @@ export const PEDAL_DEFS: PedalDef[] = [
   },
   {
     type: 'flanger',
+    kind: 'audio',
     label: 'Flanger',
     description: 'Short modulated delay with feedback — jet-plane sweep.',
     knobs: [
@@ -125,6 +158,7 @@ export const PEDAL_DEFS: PedalDef[] = [
   },
   {
     type: 'phaser',
+    kind: 'audio',
     label: 'Phaser',
     description: 'Sweeping notches — phase-shifted copies wash over the picture.',
     knobs: [
@@ -135,6 +169,7 @@ export const PEDAL_DEFS: PedalDef[] = [
   },
   {
     type: 'compressor',
+    kind: 'audio',
     label: 'Compressor',
     description: 'Tames loud peaks in the audio envelopes and the picture brightness.',
     knobs: [
@@ -142,6 +177,92 @@ export const PEDAL_DEFS: PedalDef[] = [
       { key: 'ratio', label: 'Ratio', min: 1, max: 20, default: 4, step: 0.5 },
       { key: 'attack', label: 'Attack', min: 0.001, max: 0.5, default: 0.01, step: 0.005 },
       { key: 'release', label: 'Release', min: 0.01, max: 1, default: 0.2, step: 0.01 },
+    ],
+  },
+  {
+    type: 'vhs',
+    kind: 'video',
+    label: 'VHS Tracking',
+    description: 'Worn-tape tracking: horizontal jitter, dropouts and noise.',
+    knobs: [
+      { key: 'jitter', label: 'Jitter', min: 0, max: 1, default: 0.5, step: 0.01 },
+      { key: 'dropout', label: 'Dropout', min: 0, max: 1, default: 0.3, step: 0.01 },
+      { key: 'noise', label: 'Noise', min: 0, max: 1, default: 0.25, step: 0.01 },
+    ],
+  },
+  {
+    type: 'chroma',
+    kind: 'video',
+    label: 'Chromatic Aberration',
+    description: 'Pulls the red and blue channels apart at the edges.',
+    knobs: [
+      { key: 'amount', label: 'Amount', min: 0, max: 0.05, default: 0.012, step: 0.001 },
+    ],
+  },
+  {
+    type: 'blur',
+    kind: 'video',
+    label: 'Blur',
+    description: 'Soft 9-tap blur. Amount = blur radius.',
+    knobs: [
+      { key: 'amount', label: 'Amount', min: 0, max: 8, default: 2, step: 0.1 },
+    ],
+  },
+  {
+    type: 'pixelate',
+    kind: 'video',
+    label: 'Pixelate',
+    description: 'Blocks the picture into chunky pixels.',
+    knobs: [
+      { key: 'size', label: 'Block size', min: 2, max: 64, default: 12, step: 1 },
+    ],
+  },
+  {
+    type: 'posterize',
+    kind: 'video',
+    label: 'Posterize',
+    description: 'Flattens colours into a few flat levels.',
+    knobs: [
+      { key: 'levels', label: 'Levels', min: 2, max: 16, default: 5, step: 1 },
+    ],
+  },
+  {
+    type: 'invert',
+    kind: 'video',
+    label: 'Invert',
+    description: 'Flips the colours. Wet/dry gives a partial invert.',
+    knobs: [
+      { key: 'amount', label: 'Amount', min: 0, max: 1, default: 1, step: 0.01 },
+    ],
+  },
+  {
+    type: 'vignette',
+    kind: 'video',
+    label: 'Vignette',
+    description: 'Darkens the corners, like an old lens.',
+    knobs: [
+      { key: 'amount', label: 'Amount', min: 0, max: 1, default: 0.6, step: 0.01 },
+    ],
+  },
+  {
+    type: 'scanlines',
+    kind: 'video',
+    label: 'Scanlines / CRT',
+    description: 'CRT scanlines, a touch of barrel curve and flicker.',
+    knobs: [
+      { key: 'amount', label: 'Scanlines', min: 0, max: 1, default: 0.6, step: 0.01 },
+      { key: 'curve', label: 'Curve', min: 0, max: 1, default: 0.3, step: 0.01 },
+      { key: 'flicker', label: 'Flicker', min: 0, max: 1, default: 0.2, step: 0.01 },
+    ],
+  },
+  {
+    type: 'huesat',
+    kind: 'video',
+    label: 'Hue / Saturation',
+    description: 'Rotate the hue and boost or cut saturation.',
+    knobs: [
+      { key: 'hue', label: 'Hue shift', min: -1, max: 1, default: 0, step: 0.01 },
+      { key: 'saturation', label: 'Saturation', min: 0, max: 2, default: 1, step: 0.01 },
     ],
   },
 ]
@@ -156,6 +277,15 @@ export const PEDAL_TYPE_ID: Record<PedalType, number> = {
   flanger: 6,
   phaser: 7,
   compressor: 8,
+  vhs: 9,
+  chroma: 10,
+  blur: 11,
+  pixelate: 12,
+  posterize: 13,
+  invert: 14,
+  vignette: 15,
+  scanlines: 16,
+  huesat: 17,
 }
 
 export const MAX_PEDALS = 8

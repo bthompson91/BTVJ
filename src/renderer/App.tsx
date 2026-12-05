@@ -17,7 +17,7 @@ import {
   type Scene,
 } from './decks'
 import { useTapTempo } from './tempo'
-import { useVideoSources } from './video'
+import { CAMERA_DEVICE_KEY, useVideoSources } from './video'
 import { useRecorder } from './recording'
 import {
   isAudioDriven,
@@ -330,6 +330,10 @@ function useActiveShader(shaderId: string, installed: InstalledShaderMeta[]) {
 /* ---------------- Control window ---------------- */
 
 function ControlView() {
+  // v0.4: performance view vs Settings screen. Both stay mounted —
+  // the Settings screen is a view switch, not an unmount, so the
+  // render loop keeps running and the show never stops behind it.
+  const [view, setView] = useState<'performance' | 'settings'>('performance')
   const [params, setParams] = useState<Params>(DEFAULT_PARAMS)
   const paramsRef = useRef(params)
   paramsRef.current = params
@@ -1024,10 +1028,42 @@ function ControlView() {
   // Tap beat shown on the meter when the tap clock is on.
   const beatShown = tempo.source === 'tap' ? tempo.tapBeat(performance.now()) : meter.beat
 
+  // v0.4 Settings: media device lists (audio in via audio.ts,
+  // camera here — labels appear once permission is granted).
+  const [mediaDevices, setMediaDevices] = useState<MediaDeviceInfo[]>([])
+  const [cameraDeviceId, setCameraDeviceId] = useState<string>(() => {
+    try {
+      return localStorage.getItem(CAMERA_DEVICE_KEY) ?? ''
+    } catch {
+      return ''
+    }
+  })
+  const refreshMediaDevices = useCallback(async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return
+    try {
+      setMediaDevices(await navigator.mediaDevices.enumerateDevices())
+    } catch {
+      /* ignore */
+    }
+  }, [])
+  useEffect(() => {
+    void refreshMediaDevices()
+  }, [refreshMediaDevices])
+  const setCameraDevice = useCallback((id: string) => {
+    setCameraDeviceId(id)
+    try {
+      localStorage.setItem(CAMERA_DEVICE_KEY, id)
+    } catch {
+      /* ignore */
+    }
+    // Takes effect the next time a camera deck starts (see Settings).
+  }, [])
+
   return (
     <div className="app">
       <header className="deck-header">
-        <h1>BTVJ <span className="version">v0.3</span></h1>
+        <div className="tape-slot" aria-hidden><span className="tape-label">BTVJ • VHS</span></div>
+        <h1>BTVJ <span className="version">v0.4</span></h1>
         <span className="hint">
           {hasBridge ? 'Electron' : 'Browser preview — output window, MIDI + mic still work, NDI needs the app'}
         </span>
@@ -1036,9 +1072,18 @@ function ControlView() {
           <span><span className="led led-green" />SP</span>
           <span><span className="led led-amber" />HI-FI</span>
         </span>
+        {view === 'performance' ? (
+          <button className="settings-button" onClick={() => setView('settings')}>
+            ⚙ Settings
+          </button>
+        ) : (
+          <button className="settings-button" onClick={() => setView('performance')}>
+            ← Back to performance
+          </button>
+        )}
       </header>
 
-      <main>
+      <main className={view === 'settings' ? 'performance-main view-hidden' : 'performance-main'}>
         <section className="panel preview-panel">
           <h2>Preview — Mix</h2>
           <div className="preview-deck">
@@ -1086,6 +1131,31 @@ function ControlView() {
             <Meter label="Treble" value={meter.treble} />
             <Meter label="Level" value={meter.level} />
             <span className={`beat ${beatShown > 0.5 ? 'hit' : ''}`}>● BEAT</span>
+          </div>
+          <div className="row transport-row preview-rec">
+            {recorder.recording ? (
+              <button className="transport-stop" onClick={recorder.stop}>
+                ■ Stop recording
+              </button>
+            ) : (
+              <button
+                className="transport-play"
+                disabled={!recorder.supported}
+                onClick={recorder.start}
+              >
+                ● Record mix
+              </button>
+            )}
+            <span className="status">
+              {recorder.recording && (
+                <>
+                  <span className="led led-red rec-blink" /> REC{' '}
+                  {Math.floor(recorder.elapsed / 60)}:
+                  {String(recorder.elapsed % 60).padStart(2, '0')}
+                </>
+              )}
+              {!recorder.recording && (recorder.status || 'Records the mix preview as WebM — format in Settings.')}
+            </span>
           </div>
         </section>
 
@@ -1154,9 +1224,6 @@ function ControlView() {
               />
             ))}
           </div>
-          {shadersDir && (
-            <p className="note">Installed shaders live in: <code>{shadersDir}</code></p>
-          )}
         </section>
 
         <section className="panel scenes-panel">
@@ -1416,6 +1483,27 @@ function ControlView() {
           </div>
         </section>
 
+      </main>
+
+      <div className={view === 'settings' ? 'settings-view' : 'settings-view view-hidden'}>
+        <section className="panel settings-intro">
+          <h2>Settings</h2>
+          <p className="note">
+            Configure-once things live here. The show keeps running behind
+            this screen — the preview, output and audio never stop while
+            you change a setting, and changes take effect immediately.
+          </p>
+          <div className="row">
+            <button className="settings-button" onClick={() => setView('performance')}>
+              ← Back to performance
+            </button>
+            <span className="status">
+              Output: {outputState ? (outputState.visible ? 'visible' : 'hidden') : '—'}
+              {' · '}Mic: {audio.micStatus}
+              {' · '}MIDI: {midi.inputs.length} input{midi.inputs.length === 1 ? '' : 's'}
+            </span>
+          </div>
+        </section>
         <section className="panel library-panel">
           <h2>Shader Library — Ghost Arcade</h2>
           <p className="note">
@@ -1520,10 +1608,35 @@ function ControlView() {
             credit come from each shader's own header and show after install.
             No thumbnails: the catalog does not provide thumbnail URLs.
           </p>
+          <h3>Installed shaders</h3>
+          {shadersDir && (
+            <p className="note">Installed shaders live in: <code>{shadersDir}</code></p>
+          )}
+          {installed.length === 0 ? (
+            <p className="note">Nothing installed yet — Install from the catalog above.</p>
+          ) : (
+            <div className="library-list installed-list">
+              {installed.map((m) => (
+                <div className="library-row tape-row" key={m.file}>
+                  <div className="library-info">
+                    <strong>{m.name}</strong>
+                    <span className="library-meta">
+                      {m.description || 'No description.'}
+                      {m.credit ? ` — ${m.credit}` : ''}
+                    </span>
+                    <span className="library-file">{m.file}</span>
+                  </div>
+                  {m.error && <span className="error">{m.error}</span>}
+                  <button onClick={() => void uninstallShader(m.file)}>Uninstall</button>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
 
         <section className="panel vu-panel">
           <h2>Sound reactive</h2>
+          <p className="note">Mic on/off lives here too — the meters stay on the performance screen.</p>
           <div className="row">
             {micOn ? (
               <button onClick={audio.stopMic}>Stop mic</button>
@@ -1538,6 +1651,26 @@ function ControlView() {
           <p className="note">
             Bass → scale pulse &amp; beat · Treble → hue shift · Level → brightness.
             {!micOn && ' No mic: the preview runs a gentle idle pulse instead.'}
+          </p>
+          <div className="param-row">
+            <label>Audio input</label>
+            <select
+              value={audio.deviceId}
+              onChange={(e) => audio.setAudioDevice(e.target.value)}
+            >
+              <option value="">Default input</option>
+              {audio.devices.map((d, i) => (
+                <option key={d.deviceId || i} value={d.deviceId}>
+                  {d.label || `Microphone ${i + 1}`}
+                </option>
+              ))}
+            </select>
+            <button onClick={() => void audio.refreshDevices()}>Refresh</button>
+          </div>
+          <p className="note">
+            Changing the input takes effect immediately — if the mic is
+            running it restarts on the new device. Device names appear
+            once mic permission is granted.
           </p>
           <div className="param-row">
             <label>Sensitivity</label>
@@ -1587,6 +1720,58 @@ function ControlView() {
               : '—'}
           </p>
           <p className="note">Mappings are saved to localStorage and restored on launch.</p>
+          <div className="row">
+            <span className="status">
+              {Object.keys(midi.mappings).length} CC mapping
+              {Object.keys(midi.mappings).length === 1 ? '' : 's'} ·{' '}
+              {Object.keys(midi.noteMappings).length} note mapping
+              {Object.keys(midi.noteMappings).length === 1 ? '' : 's'}
+            </span>
+            <button
+              onClick={() => midi.clearAllMappings()}
+              disabled={
+                Object.keys(midi.mappings).length === 0 &&
+                Object.keys(midi.noteMappings).length === 0
+              }
+            >
+              Clear all MIDI mappings
+            </button>
+          </div>
+          <p className="note">
+            Individual bindings are cleared from the Learn buttons on the
+            performance screen (CC ✕ / Note ✕ next to each parameter).
+          </p>
+        </section>
+
+        <section className="panel">
+          <h2>Video &amp; camera</h2>
+          <p className="note">
+            Which camera a camera deck opens. A deck already running keeps
+            its camera until it restarts — switch the deck to a shader and
+            back, or restart the app, to pick up a new camera.
+          </p>
+          <div className="param-row">
+            <label>Camera</label>
+            <select
+              value={cameraDeviceId}
+              onChange={(e) => setCameraDevice(e.target.value)}
+            >
+              <option value="">Default camera</option>
+              {mediaDevices
+                .filter((d) => d.kind === 'videoinput')
+                .map((d, i) => (
+                  <option key={d.deviceId || i} value={d.deviceId}>
+                    {d.label || `Camera ${i + 1}`}
+                  </option>
+                ))}
+            </select>
+            <button onClick={() => void refreshMediaDevices()}>Refresh</button>
+          </div>
+          <p className="note">
+            Camera names appear once camera permission is granted. The
+            output window opens the same camera itself — if your camera
+            can only be opened once, the output deck may stay black.
+          </p>
         </section>
 
         <section className="panel output-panel">
@@ -1617,37 +1802,13 @@ function ControlView() {
           </p>
 
           <h3>Recording</h3>
-          <div className="row">
-            {recorder.recording ? (
-              <button className="transport-stop" onClick={recorder.stop}>
-                ■ Stop recording
-              </button>
-            ) : (
-              <button
-                className="transport-play"
-                disabled={!recorder.supported}
-                onClick={recorder.start}
-              >
-                ● Record mix
-              </button>
-            )}
-            <span className="status">
-              {recorder.recording && (
-                <>
-                  <span className="led led-red rec-blink" /> REC{' '}
-                  {Math.floor(recorder.elapsed / 60)}:
-                  {String(recorder.elapsed % 60).padStart(2, '0')}
-                </>
-              )}
-              {!recorder.recording && (recorder.status || 'Records the mix preview as WebM.')}
-            </span>
-          </div>
           <p className="note">
-            Records the preview canvas — the identical mix to the output
-            window — as a .webm file (VP9/VP8, not MP4). In the Electron
-            app a Save dialog asks where to put it; in a browser tab it
-            downloads instead. Long takes are held in memory until you
-            stop, so keep takes reasonable.
+            The ● Record mix button is on the performance screen, under
+            the preview. Recordings are .webm files (VP9/VP8, not MP4)
+            of the mix preview — the identical mix to the output window.
+            In the Electron app a Save dialog asks where to put the file;
+            in a browser tab it downloads instead. Long takes are held in
+            memory until you stop, so keep takes reasonable.
             {!recorder.supported && ' MediaRecorder is not available in this window.'}
           </p>
 
@@ -1679,7 +1840,7 @@ function ControlView() {
             Until the NDI SDK is wired in, the helper is a stub that prints a TODO.
           </p>
         </section>
-      </main>
+      </div>
     </div>
   )
 }
@@ -1890,6 +2051,11 @@ function PedalRow({
         <strong className="pedal-label">
           {index + 1}. {def.label}
         </strong>
+        {def.kind === 'video' && (
+          <span className="pedal-kind" title="Video FX pedal — a picture effect, not an audio DSP emulation">
+            VIDEO FX
+          </span>
+        )}
         <label className="toggle" title="Footswitch — click to bypass / engage">
           <input
             type="checkbox"
@@ -2163,9 +2329,16 @@ function DeckCard({
           value={addPedalType}
           onChange={(e) => setAddPedalType(e.target.value as PedalType)}
         >
-          {PEDAL_DEFS.map((d) => (
-            <option key={d.type} value={d.type}>{d.label}</option>
-          ))}
+          <optgroup label="Audio DSP">
+            {PEDAL_DEFS.filter((d) => d.kind === 'audio').map((d) => (
+              <option key={d.type} value={d.type}>{d.label}</option>
+            ))}
+          </optgroup>
+          <optgroup label="Video FX">
+            {PEDAL_DEFS.filter((d) => d.kind === 'video').map((d) => (
+              <option key={d.type} value={d.type}>{d.label}</option>
+            ))}
+          </optgroup>
         </select>
         <button
           disabled={deck.pedals.length >= MAX_PEDALS}

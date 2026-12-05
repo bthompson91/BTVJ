@@ -92,7 +92,9 @@ void main() {
 // (type / on / wet / p0..p3 per slot) arrives as uniform arrays, so
 // reordering or retweaking a pedal never recompiles the shader.
 // Pedal type ids: 1 distortion, 2 overdrive, 3 bitcrusher, 4 delay,
-// 5 chorus, 6 flanger, 7 phaser, 8 compressor (see pedals.ts).
+// 5 chorus, 6 flanger, 7 phaser, 8 compressor, 9 vhs, 10 chroma,
+// 11 blur, 12 pixelate, 13 posterize, 14 invert, 15 vignette,
+// 16 scanlines, 17 huesat (see pedals.ts).
 const POST_FRAG = `#version 300 es
 precision highp float;
 precision highp int;
@@ -115,6 +117,13 @@ uniform float u_pedalP2[8];
 uniform float u_pedalP3[8];
 
 const vec3 LUM = vec3(0.2126, 0.7152, 0.0722);
+
+// Cheap deterministic hash for the VHS/noise effects.
+float hash21(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
 
 vec4 applyPedal(int type, vec4 col, vec2 uv, float p0, float p1, float p2, float p3) {
   if (type == 1) {
@@ -170,6 +179,82 @@ vec4 applyPedal(int type, vec4 col, vec2 uv, float p0, float p1, float p2, float
     float comp = over * (1.0 - 1.0 / max(p1, 1.0));
     float gain = clamp((l - comp) / max(l, 0.001), 0.0, 1.5);
     return vec4(col.rgb * gain, col.a);
+  }
+  // ---- v0.4 video FX pedals (9-17) ----
+  if (type == 9) {
+    // VHS tracking: per-row horizontal jitter + dropout bands + noise
+    float row = floor(uv.y * u_res.y);
+    float jit = (hash21(vec2(row, floor(u_time * 24.0))) - 0.5) * p0 * 0.03;
+    vec4 c = texture(u_scene, uv + vec2(jit, 0.0));
+    float d = hash21(vec2(row, floor(u_time * 8.0)));
+    if (d < p1) {
+      float n = hash21(uv * u_res + fract(u_time));
+      c.rgb = vec3(n);
+    }
+    c.rgb += (hash21(uv * u_res + u_time) - 0.5) * p2 * 0.4;
+    return c;
+  }
+  if (type == 10) {
+    // chromatic aberration: red/blue pulled apart horizontally
+    float r = texture(u_scene, uv + vec2(p0, 0.0)).r;
+    float b = texture(u_scene, uv - vec2(p0, 0.0)).b;
+    return vec4(r, col.g, b, col.a);
+  }
+  if (type == 11) {
+    // blur: 9-tap box blur, p0 = radius in pixels
+    vec2 step = vec2(p0) / u_res;
+    vec3 acc = vec3(0.0);
+    for (int x = -1; x <= 1; x++) {
+      for (int y = -1; y <= 1; y++) {
+        acc += texture(u_scene, uv + vec2(float(x), float(y)) * step).rgb;
+      }
+    }
+    return vec4(acc / 9.0, col.a);
+  }
+  if (type == 12) {
+    // pixelate: quantise UV into blocks (colour untouched)
+    vec2 grid = vec2(p0, p0 * u_res.y / u_res.x);
+    vec2 uvq = (floor(uv * grid) + 0.5) / grid;
+    return texture(u_scene, uvq);
+  }
+  if (type == 13) {
+    // posterize: quantise colour levels
+    return vec4(floor(col.rgb * p0) / p0, col.a);
+  }
+  if (type == 14) {
+    // invert: p0 = amount (wet/dry gives partial invert too)
+    return vec4(mix(col.rgb, vec3(1.0) - col.rgb, p0), col.a);
+  }
+  if (type == 15) {
+    // vignette: darkened corners
+    float d = distance(uv, vec2(0.5));
+    return vec4(col.rgb * (1.0 - p0 * smoothstep(0.35, 0.85, d)), col.a);
+  }
+  if (type == 16) {
+    // scanlines / CRT: barrel curve + scanlines + flicker
+    vec2 cc = uv - 0.5;
+    float r2 = dot(cc, cc);
+    vec2 duv = uv + cc * r2 * p1 * 0.35;
+    vec4 c = texture(u_scene, duv);
+    float scan = 0.5 + 0.5 * sin(duv.y * u_res.y * 3.14159);
+    c.rgb *= mix(1.0, 0.55 + 0.45 * scan, p0);
+    c.rgb *= 1.0 - p2 * 0.08 * (0.5 + 0.5 * sin(u_time * 47.0));
+    return c;
+  }
+  if (type == 17) {
+    // hue / saturation: YIQ hue rotation, then saturation
+    vec3 yiq = mat3(0.299, 0.587, 0.114,
+                    0.596, -0.274, -0.322,
+                    0.211, -0.523, 0.312) * col.rgb;
+    float ang = p0 * 3.14159;
+    float ca = cos(ang);
+    float sa = sin(ang);
+    vec3 rot = vec3(yiq.x, yiq.y * ca - yiq.z * sa, yiq.y * sa + yiq.z * ca);
+    vec3 c = mat3(1.0, 0.956, 0.619,
+                  1.0, -0.272, -0.647,
+                  1.0, -1.106, 1.703) * rot;
+    float l = dot(c, LUM);
+    return vec4(mix(vec3(l), c, p1), col.a);
   }
   return col;
 }

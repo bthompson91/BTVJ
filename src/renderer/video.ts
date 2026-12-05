@@ -28,6 +28,18 @@ export function filePathToUrl(path: string): string {
   return posix.startsWith('/') ? `file://${posix}` : `file:///${posix}`
 }
 
+export const CAMERA_DEVICE_KEY = 'btvj.cameraDeviceId'
+
+/** Camera device chosen in Settings (persisted). The output window
+ *  reads the same key, so both windows use the same camera. */
+export function getCameraDeviceId(): string {
+  try {
+    return localStorage.getItem(CAMERA_DEVICE_KEY) ?? ''
+  } catch {
+    return ''
+  }
+}
+
 export function useVideoSources() {
   const elsRef = useRef<(HTMLVideoElement | null)[]>([null, null])
   const streamsRef = useRef<(MediaStream | null)[]>([null, null])
@@ -76,8 +88,13 @@ export function useVideoSources() {
         if (streamsRef.current[deck]) return // already running
         setCam(deck, 'loading')
         try {
+          const deviceId = getCameraDeviceId()
           const stream = await navigator.mediaDevices.getUserMedia({
-            video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+            video: {
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+              ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+            },
             audio: false,
           })
           streamsRef.current[deck] = stream

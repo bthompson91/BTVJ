@@ -184,9 +184,23 @@ export function useMidi(
     localStorage.setItem(NOTE_STORAGE_KEY, JSON.stringify(next))
   }, [])
 
+  /** v0.4 Settings: wipe every CC + note binding at once. */
+  const clearAllMappings = useCallback(() => {
+    mappingsRef.current = {}
+    noteMappingsRef.current = {}
+    setMappings({})
+    setNoteMappings({})
+    try {
+      localStorage.removeItem(STORAGE_KEY)
+      localStorage.removeItem(NOTE_STORAGE_KEY)
+    } catch {
+      /* ignore */
+    }
+  }, [])
+
   return {
     supported, inputs, selectedId, setSelectedId,
     lastMessage, learnTarget, setLearnTarget, mappings, clearMapping,
-    noteMappings, clearNoteMapping,
+    noteMappings, clearNoteMapping, clearAllMappings,
   }
 }

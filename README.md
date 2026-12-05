@@ -4,10 +4,12 @@ Cross-platform VJ software. Control UI on the main display, fullscreen
 visuals on a second monitor, sound-reactive, MIDI-mappable, with
 Syphon/Spout and NDI outputs.
 
+v0.4 — a Settings screen for configure-once things, a control UI
+laid out to fit a 16:9 screen, properly skeuomorphic hardware
+styling, and nine video FX pedals in the same pedalboard chain.
 v0.3 — A/B mixing decks with a crossfader, scenes / cue list with
 autopilot, tap BPM, video clips + live camera as deck sources, text
-overlays, and recording the mix to WebM. All in the same retro
-VHS-player / mixing-desk style as v0.2.
+overlays, and recording the mix to WebM.
 
 ## Run it
 
@@ -224,6 +226,29 @@ and to the built-in shader and installed ISF shaders.
 | Phaser | LFO-swept phase copies + sinusoidal notch washing over the picture. |
 | Compressor | Tames loud peaks: brightness compression curve on the picture (GLSL) **and** an envelope follower on the audio levels in JS (threshold / ratio / attack / release), so the compressor also calms the sound-reactive envelopes feeding every shader. |
 
+### Video FX pedals (v0.4)
+
+Same chain, same UI — add / bypass / wet-dry / knobs / MIDI Learn /
+persist, per deck, preview and output. Each carries a **VIDEO FX**
+tag on its label so the board reads as two kinds of pedal in one
+chain. All nine are GLSL in the same post pass.
+
+| Pedal | What it does to the picture |
+|---|---|
+| VHS Tracking | Worn-tape tracking: per-row horizontal jitter, dropout bands that go to noise, and tape noise. Jitter / Dropout / Noise. |
+| Chromatic Aberration | Pulls the red and blue channels apart horizontally. Amount. |
+| Blur | Soft 9-tap box blur. Amount = radius in pixels. |
+| Pixelate | Blocks the picture into chunky pixels. Block size. |
+| Posterize | Flattens colours into a few flat levels. Levels. |
+| Invert | Flips the colours (1 − colour). Amount; wet/dry gives a partial invert. |
+| Vignette | Darkens the corners, like an old lens. Amount. |
+| Scanlines / CRT | CRT scanlines, a touch of barrel curve and flicker. Scanlines / Curve / Flicker. |
+| Hue / Saturation | Rotates the hue (YIQ matrix) and boosts or cuts saturation. Hue shift / Saturation. |
+
+The chain still holds **max 8 pedals per deck** (the post shader has
+8 uniform slots) — now there are 17 pedal types to choose from, 8
+audio DSP + 9 video FX, in any order, mixed freely.
+
 Each pedal has an enable/bypass toggle, a wet/dry mix slider, and its
 knobs as sliders — all MIDI-learnable (targets `pedal:<id>:<param>`
 and `pedal:<id>:wet`). Pedals reorder with ↑/↓ buttons, can be added
@@ -234,23 +259,30 @@ Per-pixel work runs on the GPU in the post pass; the only JS-side DSP
 is the compressor's envelope follower on the audio levels. The delay
 pedal's trails come from the feedback texture, not from JS.
 
-## Retro styling (v0.2)
+## Retro styling (v0.2, skeuomorphic in v0.4)
 
 The whole control UI is styled like late-80s / early-90s hardware —
 a VCR + mixing desk — in `src/renderer/styles.css` only (plus class
-hooks in `App.tsx`, no logic changes):
+hooks in `App.tsx`, no logic changes). v0.4 rewrote the theme
+properly **skeuomorphic** (the v0.2 look was too flat): every control
+is a physical object, built from CSS gradients and shadows only:
 
-- Deck header with blinking REC, SP and HI-FI LEDs; preview wrapped
-  as a VCR deck with a VHS OSD (`▶ PLAY`, `SP`, live tape counter)
-  and a subtle scanline overlay.
-- Parameters panel as mixer channel strips with vertical faders and
-  amber seven-segment readouts.
-- Bass/mid/treble/level meters as segmented VU bars (green → amber →
-  red) with a glowing red BEAT LED.
-- Pedalboard as coloured metal stompboxes: cream label strip, round
-  footswitch bypass, red LED when engaged, round CSS dial knobs.
+- **Materials:** brushed metal panels (fine vertical gradient lines),
+  textured black plastic (crosshatch), rubberised fader caps with
+  grip lines, glass over the VU meters and seven-seg displays
+  (diagonal shine), metal screws in every panel corner.
+- **Depth:** bevelled edges (light top, dark bottom), inset + drop
+  shadows, highlights on top faces, buttons that sink when pressed.
+- **Knobs:** round 3D dials with a ridged edge and a pointer line
+  (the range slider stays underneath, so MIDI Learn is untouched).
+- **Faders:** a real rail/groove with a chunky rubber cap sitting in it.
+- **LEDs:** glowing domes with a halo, not flat dots.
+- **Pedals:** coloured metal stompbox enclosures with a folded edge,
+  cream label plate, and a big round metal footswitch that depresses.
+- **VCR deck:** front faceplate with a tape slot, display window with
+  glass reflection, chunky transport keys, VHS OSD (`▶ PLAY`, `SP`,
+  live tape counter) and a scanline overlay on the preview.
 - Shader Library rows as VHS tape spines (amber/orange label edge).
-- Output buttons as transport keys (▶ show / ■ hide / ⛶ fullscreen).
 
 No webfonts, images or new dependencies — monospace stack only, CSS only.
 
@@ -349,6 +381,70 @@ Limits, stated honestly:
 - **No Ableton Link, no Art-Net/DMX out, no phone remote** — none of
   those were approved for v0.3.
 
+## Settings screen + 16:9 layout (v0.4)
+
+### Settings screen
+
+⚙ **Settings** in the header opens a dedicated Settings screen;
+**← Back to performance** (header or top of the screen) returns in
+one click. Both views stay mounted, so the show never stops behind
+Settings — the preview, output and audio keep running while you
+change a setting, and changes take effect immediately.
+
+What moved to Settings (and what stayed on the performance screen):
+
+| Moved to Settings | Stayed on performance |
+|---|---|
+| Output display picker, Show/Hide output, Toggle fullscreen, output state | Preview + mix, deck thumbnails, crossfader |
+| Syphon/Spout toggle, NDI start/stop + status | A/B decks, per-deck pedalboards |
+| Mic on/off, audio input device, sensitivity, smoothing | Mixer parameters (vertical faders) |
+| MIDI input device, last MIDI message, clear-all-mappings | Scenes / cue list, autopilot, tap BPM |
+| Camera device selection | Text overlay text/position/size/show |
+| Ghost Arcade library browser, installed-shader list + uninstall, shaders folder location | ● Record mix button (+ elapsed) |
+| Recording format note (.webm, Save dialog) | VU meters + BEAT |
+
+Settings persist: audio sensitivity/smoothing and the audio/camera
+device choices are saved to `localStorage` and restored on launch.
+Changing the audio input restarts the mic on the new device at once;
+changing the camera takes effect the next time a camera deck starts
+(a running deck keeps its camera until it restarts). MIDI mappings
+are cleared all at once from Settings; individual bindings are still
+cleared from the Learn buttons on the performance screen.
+
+### 16:9 layout
+
+The control window defaults to 1280×720 and the whole performance
+view fits a 16:9 window without page scrolling, at 1920×1080 and at
+1280×720. `.app` is `100vw × 100vh`; the performance view is a
+12-column grid:
+
+```
+header (fixed height)
+┌───────────────────────┬───────────────────────────────┐
+│ Preview + mix         │ Decks A/B (scrolls inside)    │
+│ (rows 1-2, cols 1-5)  ├───────────────────────────────┤
+│                       │ Scenes / cue list (scrolls)   │
+├──────────┬────────────┼───────────────┬───────────────┤
+│ Mixer    │ Tap BPM    │ Text overlay  │  (row 3)      │
+└──────────┴────────────┴───────────────┴───────────────┘
+```
+
+Panels shrink and scroll internally (vertical faders clamp to the
+row height) but never push the page taller than the viewport. Below
+900 px wide the grid stacks vertically instead (small windows /
+browser tabs). The Settings screen uses the same 100vh chassis: an
+intro row, then library + sound, MIDI + camera, and output across
+three equal rows, each panel scrolling internally.
+
+### v0.4 limits
+
+- The Settings screen is a view switch inside the control window,
+  not a separate window — it covers the performance view while open
+  (the visuals keep running behind it).
+- Camera device changes need a camera-deck restart to take effect.
+- The chain is still max 8 pedals per deck (post-shader uniform
+  slots), now 17 types to choose from.
+
 ## What works / what is stubbed
 
 | Feature | v0.2 status |
@@ -360,7 +456,7 @@ Limits, stated honestly:
 | MIDI input list, MIDI Learn, CC → parameter, saved mappings, last-message display | Works (needs a MIDI device; Web MIDI). Learn also covers ISF inputs and pedal knobs/wet. |
 | Ghost Arcade library browser + Install | Works (needs network to fetch the catalog; offline shows a retry). Catalog provides no thumbnails. |
 | ISF loader (float/bool/color/point2D/event/audio inputs) | Works. Verified against real Ghost Arcade shaders (see below). Generator shaders only; no image inputs, no Shadertoy, no multi-pass. |
-| Pedalboard (8 pedals, reorder, bypass, wet/dry, MIDI Learn) | Works. GLSL post pass + JS compressor envelope. Now per deck. |
+| Pedalboard (17 pedals: 8 audio DSP + 9 video FX, reorder, bypass, wet/dry, MIDI Learn) | Works. GLSL post pass + JS compressor envelope. Per deck, max 8 in the chain. |
 | A/B decks + crossfader (MIDI-learnable) | Works. Two shader/clip/camera decks, per-deck pedals, mix preview + thumbnails. |
 | Scenes / cue list + autopilot | Works. Save/fire/prev/next, MIDI note + CC learn, autopilot every N bars at tap BPM. |
 | Tap BPM | Works. Median of last taps; overrides mic beat; back to audio. No Ableton Link. |
