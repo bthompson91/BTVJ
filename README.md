@@ -4,6 +4,12 @@ Cross-platform VJ software. Control UI on the main display, fullscreen
 visuals on a second monitor, sound-reactive, MIDI-mappable, with
 Syphon/Spout and NDI outputs.
 
+v0.5 — projection mapping, all four phases: corner pinning with a
+real GLSL homography warp, multiple surfaces, shape + luma + deck
+masks (plus a Mask pedal in the chain), tape-deck mapping library,
+and the quirky warp modes (worn-tape wobble, CRT curl, MIDI-mappable
+warp, beat-warp), edge blending, test patterns, wireframe preview
+and per-surface brightness/gamma. See "Projection mapping (v0.5)".
 v0.4.2 — retargets the control UI to 1920×1080 as the primary size:
 bigger preview, larger hit targets and type, and everything visible
 at 1080p with no internal scrolling. 1280×720 still fits (bottom row
@@ -255,8 +261,8 @@ chain. All nine are GLSL in the same post pass.
 | Hue / Saturation | Rotates the hue (YIQ matrix) and boosts or cuts saturation. Hue shift / Saturation. |
 
 The chain still holds **max 8 pedals per deck** (the post shader has
-8 uniform slots) — now there are 17 pedal types to choose from, 8
-audio DSP + 9 video FX, in any order, mixed freely.
+8 uniform slots) — now there are 18 pedal types to choose from, 8
+audio DSP + 10 video FX, in any order, mixed freely.
 
 Each pedal has an enable/bypass toggle, a wet/dry mix slider, and its
 knobs as sliders — all MIDI-learnable (targets `pedal:<id>:<param>`
@@ -456,7 +462,107 @@ three equal rows, each panel scrolling internally.
   (the visuals keep running behind it).
 - Camera device changes need a camera-deck restart to take effect.
 - The chain is still max 8 pedals per deck (post-shader uniform
-  slots), now 17 types to choose from.
+  slots), now 18 types to choose from.
+
+## Projection mapping (v0.5)
+
+Keep it quirky, not a Resolume clone — the mapping is built out of
+BTVJ's own hardware language (tapes, pedals, VHS, PVM) instead of a
+CAD-style mapper.
+
+### How the warp works
+
+The mix is rendered into an offscreen texture, then each enabled
+mapping surface draws that texture through a **homography** — a 3×3
+matrix mapping the unit square onto the surface's four corners,
+computed in `src/renderer/mapping.ts` (direct linear transform) and
+inverted per fragment in the GLSL map pass (`visuals.ts`, `MAP_FRAG`;
+GLSL ES 3.00 has `inverse(mat3)`). Masks, CRT curl, edge blend,
+brightness/gamma and the test pattern all run in that same pass, per
+surface. The preview and the output window run the identical path,
+so what you pin is what the projector shows.
+
+### Phase 1 — mapping core
+
+- **Corner pinning:** ◈ **Map** in the header turns on Map mode — the
+  preview shows the warp wireframe and draggable corner handles
+  (TL/TR/BR/BL). Drag a handle, or select a corner and nudge with the
+  arrow keys (Shift = coarse). Corner select is MIDI-learnable
+  (`map:select:0..3` — hit a pad to pick a corner). Per display,
+  saved in `localStorage` (`btvj.mapping`).
+- **Multiple surfaces:** add as many quads as you need in Settings →
+  Mapping. Each surface shows the mix or one deck raw, so one output
+  can hit two walls / a ceiling. Surfaces draw in order, so later
+  ones can overlap earlier ones.
+- **Test patterns:** grid, checkerboard or crosshair, drawn in source
+  space so the pattern warps with the quad — line the corners up
+  against the grid instead of guessing.
+- **Presets:** flat, keystone (projector left / right / above /
+  below), trapezoid, and PVM (inset corners + barrel curl).
+- **Map toggle on the performance screen:** the ◈ Map button tweaks
+  corners mid-show without leaving the decks; full setup lives in
+  Settings → Mapping.
+
+### Phase 2 — masks
+
+- **Shape masks per surface:** rectangle, ellipse, or polygon (click
+  on the preview in Map mode to add points, up to 8), each with
+  feather / soft edge and invert. The polygon shows as a dashed
+  outline on the wireframe.
+- **Mask as a pedal:** a **Mask** pedal (video FX, type 18) lives in
+  the pedalboard chain — rect or ellipse, feather, size, invert —
+  with bypass, wet/dry, knobs and MIDI Learn like any other pedal.
+  Polygon masks live on a mapping surface, not in a pedal (the post
+  shader has no polygon uniforms).
+- **Alpha / luma masks:** a surface's mask source can be its own
+  picture's luminance (luma key, threshold + softness) or another
+  deck's live picture as the mask — move the deck and the mask moves.
+- **Mask library:** the whole mapping (corners + masks + blend) is
+  saved with each scene, so a venue's mapping comes back with the
+  look.
+
+### Phase 3 — quirky
+
+- **Worn tape:** a surface's Wobble slider drifts and jumps the quad
+  like a bad VHS — on purpose. It reuses the same tracking idea as
+  the VHS Tracking pedal.
+- **CRT corner curl:** per-surface Curl is barrel distortion, the
+  same curve as the Scanlines / CRT pedal — map onto a curved
+  PVM-style screen.
+- **Tape-deck mapping:** save the whole mapping as a 📼 tape (name +
+  spine colour) in Settings → Mapping or from the Map bar, and slot
+  it back in later. Tapes persist in `localStorage` (`btvj.mapTapes`).
+- **MIDI-mappable warp:** Learn a knob as `map:warp` and it pulls
+  the selected corner live, along its diagonal from the quad's
+  centre — the mapping itself becomes a performance move.
+- **Beat-warp:** corners breathe on the beat (tap or mic beat),
+  subtle at 0.2, wild at 1. Also MIDI-learnable (`map:beatwarp`),
+  as is wobble (`map:wobble`).
+
+### Phase 4 — polish
+
+- **Edge blending:** per-surface left / right / top / bottom fade
+  widths — overlap two projectors and the seam fades to black.
+- **Wireframe preview:** the Map-mode overlay shows every enabled
+  surface's quad, its name, its corner handles and its mask polygon
+  over the live mix.
+- **Per-surface brightness / gamma** in Settings → Mapping.
+
+### v0.5 limits, stated honestly
+
+- Real projector / second-monitor mapping is **unverified in the
+  sandbox** — the warp, masks and test patterns are verified only
+  headlessly (typecheck, build, Electron smoke launch, screenshots).
+  Corner dragging, MIDI warp and the tape library are code-checked
+  only; try them on a real projector.
+- The wireframe is drawn over the *preview* canvas, which is a
+  small PVM — fine for pinning, but the real check is the test
+  pattern on the wall.
+- The Mask pedal is rect/ellipse only; polygon is surface-level.
+- Luma/deck masks key on luminance only (no chroma key).
+- Mapping state is per machine (`localStorage`); there is no
+  export/import of tapes yet — a tape lives in the browser profile
+  that saved it.
 
 ## v0.4.2 — 1920×1080 as the primary size
 
@@ -550,7 +656,7 @@ Overdrive green and are unchanged.
 | MIDI input list, MIDI Learn, CC → parameter, saved mappings, last-message display | Works (needs a MIDI device; Web MIDI). Learn also covers ISF inputs and pedal knobs/wet. |
 | Ghost Arcade library browser + Install | Works (needs network to fetch the catalog; offline shows a retry). Catalog provides no thumbnails. |
 | ISF loader (float/bool/color/point2D/event/audio inputs) | Works. Verified against real Ghost Arcade shaders (see below). Generator shaders only; no image inputs, no Shadertoy, no multi-pass. |
-| Pedalboard (17 pedals: 8 audio DSP + 9 video FX, reorder, bypass, wet/dry, MIDI Learn) | Works. GLSL post pass + JS compressor envelope. Per deck, max 8 in the chain. |
+| Pedalboard (18 pedals: 8 audio DSP + 10 video FX, reorder, bypass, wet/dry, MIDI Learn) | Works. GLSL post pass + JS compressor envelope. Per deck, max 8 in the chain. |
 | A/B decks + crossfader (MIDI-learnable) | Works. Two shader/clip/camera decks, per-deck pedals, mix preview + thumbnails. |
 | Scenes / cue list + autopilot | Works. Save/fire/prev/next, MIDI note + CC learn, autopilot every N bars at tap BPM. |
 | Tap BPM | Works. Median of last taps; overrides mic beat; back to audio. No Ableton Link. |

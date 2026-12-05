@@ -16,6 +16,25 @@ import {
   type OverlayState,
   type Scene,
 } from './decks'
+import {
+  MAP_PRESETS,
+  effectiveMapping,
+  loadMapping,
+  loadTapes,
+  newTape,
+  presetCorners,
+  saveMapping,
+  saveTapes,
+  validSurface,
+  type MapCorner,
+  type MapPreset,
+  type MapSurface,
+  type MapTape,
+  type MappingState,
+  type MaskShapeKind,
+  type MaskSource,
+  type TestPattern,
+} from './mapping'
 import { useTapTempo } from './tempo'
 import { CAMERA_DEVICE_KEY, useVideoSources } from './video'
 import { useRecorder } from './recording'
@@ -218,7 +237,17 @@ function OutputView() {
           if (inputs[1].shader) failedRef.current.add(inputs[1].shaderId)
           renderer.renderDeck(1, { ...inputs[1], shader: null })
         }
-        renderer.presentMix(s.crossfade ?? 0, decks[0].opacity, decks[1].opacity)
+        // v0.5 mapping: mix into the mapping texture, then draw each
+        // surface warped; otherwise the plain mix straight to screen.
+        const eff = s.mapping?.enabled
+          ? effectiveMapping(s.mapping, time, audio.beat)
+          : null
+        if (eff && eff.surfaces.length > 0) {
+          renderer.renderMixToTexture(s.crossfade ?? 0, decks[0].opacity, decks[1].opacity)
+          renderer.presentMapped(eff.surfaces, eff.testPattern)
+        } else {
+          renderer.presentMix(s.crossfade ?? 0, decks[0].opacity, decks[1].opacity)
+        }
         return
       }
 
@@ -428,6 +457,46 @@ function ControlView() {
     saveOverlay(next)
   }, [])
 
+  // --- Projection mapping (v0.5) ---
+  const [mapping, setMappingState] = useState<MappingState>(loadMapping)
+  const mappingRef = useRef(mapping)
+  mappingRef.current = mapping
+  const setMapping = useCallback((next: MappingState) => {
+    setMappingState(next)
+    saveMapping(next)
+  }, [])
+  const updateMapping = useCallback(
+    (fn: (m: MappingState) => MappingState) => {
+      setMapping(fn(JSON.parse(JSON.stringify(mappingRef.current)) as MappingState))
+    },
+    [setMapping],
+  )
+  const selectedSurface: MapSurface | null =
+    mapping.surfaces.find((s) => s.id === mapping.selectedId) ?? mapping.surfaces[0] ?? null
+  const updateSelectedSurface = useCallback(
+    (patch: Partial<MapSurface> | ((s: MapSurface) => MapSurface)) => {
+      updateMapping((m) => ({
+        ...m,
+        surfaces: m.surfaces.map((s) =>
+          s.id === m.selectedId
+            ? typeof patch === 'function'
+              ? patch(s)
+              : { ...s, ...patch }
+            : s,
+        ),
+      }))
+    },
+    [updateMapping],
+  )
+  const [tapes, setTapes] = useState<MapTape[]>(loadTapes)
+  const [tapeName, setTapeName] = useState('')
+  /** Map mode: the wireframe + corner handles over the preview. */
+  const [mapMode, setMapMode] = useState(false)
+  /** Selected corner of the selected surface: 0 TL, 1 TR, 2 BR, 3 BL. */
+  const [selectedCorner, setSelectedCorner] = useState(0)
+  /** Polygon mode: clicking the preview adds a point to the mask. */
+  const [polyAddMode, setPolyAddMode] = useState(false)
+
   const [scenes, setScenes] = useState<Scene[]>(loadScenes)
   const scenesRef = useRef(scenes)
   scenesRef.current = scenes
@@ -438,6 +507,7 @@ function ControlView() {
   const tempo = useTapTempo()
   const video = useVideoSources()
   const mixCanvasRef = useRef<HTMLCanvasElement>(null)
+  const previewDeckRef = useRef<HTMLDivElement>(null)
   const recorder = useRecorder(() => mixCanvasRef.current)
 
   // --- Installed shaders / ISF values (shared by both decks) ---
@@ -482,9 +552,13 @@ function ControlView() {
         return next
       })
       setOverlay({ ...scene.overlay })
+      // v0.5: the scene's mapping + mask set comes back with the look.
+      if (scene.mapping) {
+        setMapping(JSON.parse(JSON.stringify(scene.mapping)) as MappingState)
+      }
       setActiveSceneId(scene.id)
     },
-    [persistDecks, setCrossfade, setOverlay],
+    [persistDecks, setCrossfade, setOverlay, setMapping],
   )
 
   const fireNextScene = useCallback(() => {
@@ -514,6 +588,7 @@ function ControlView() {
         Record<string, IsfValue>
       >,
       overlay: { ...overlayRef.current },
+      mapping: JSON.parse(JSON.stringify(mappingRef.current)) as MappingState,
     }
     const next = [...scenesRef.current, scene]
     setScenes(next)
@@ -560,6 +635,15 @@ function ControlView() {
         }
         return true
       }
+      // v0.5 mapping: note/CC hits select a corner of the selected
+      // surface (map:select:0..3 = TL/TR/BR/BL).
+      if (target.startsWith('map:select:')) {
+        if (normalised > 0.5) {
+          const n = Number(target.slice('map:select:'.length))
+          if (Number.isFinite(n) && n >= 0 && n <= 3) setSelectedCorner(n)
+        }
+        return true
+      }
       return false
     },
     [setCrossfade, setOverlay, fireNextScene, firePrevScene, fireScene],
@@ -568,6 +652,40 @@ function ControlView() {
   const onMidiCc = useCallback(
     (target: string, normalised: number) => {
       if (fireMidiTarget(target, normalised)) return
+      // v0.5 mapping knobs: pull the selected corner live (warp),
+      // or set the selected surface's beat-warp / wobble amounts.
+      if (target === 'map:warp') {
+        const m = mappingRef.current
+        const sel = m.surfaces.find((s) => s.id === m.selectedId) ?? m.surfaces[0]
+        if (!sel) return
+        // Pull the selected corner along its diagonal from the
+        // centroid: 0.5 = the pinned position, 0/1 = pulled in/out.
+        const cx = sel.corners.reduce((a, c) => a + c.x, 0) / 4
+        const cy = sel.corners.reduce((a, c) => a + c.y, 0) / 4
+        const c = sel.corners[selectedCorner]
+        const k = (normalised - 0.5) * 0.2
+        const next = { ...c, x: Math.min(1, Math.max(0, cx + (c.x - cx) * (1 + k))), y: Math.min(1, Math.max(0, cy + (c.y - cy) * (1 + k))) }
+        updateMapping((mm) => ({
+          ...mm,
+          surfaces: mm.surfaces.map((s) =>
+            s.id === sel.id
+              ? { ...s, corners: s.corners.map((cc, i) => (i === selectedCorner ? next : cc)) as MapSurface['corners'] }
+              : s,
+          ),
+        }))
+        return
+      }
+      if (target === 'map:beatwarp' || target === 'map:wobble') {
+        updateMapping((mm) => ({
+          ...mm,
+          surfaces: mm.surfaces.map((s) =>
+            s.id === mm.selectedId
+              ? { ...s, [target === 'map:beatwarp' ? 'beatWarp' : 'wobble']: normalised }
+              : s,
+          ),
+        }))
+        return
+      }
       const def = PARAM_DEFS.find((d) => d.key === target)
       if (def) {
         const value = def.min + normalised * (def.max - def.min)
@@ -605,7 +723,7 @@ function ControlView() {
         setIsfValue(sid, name, min + normalised * (max - min))
       }
     },
-    [fireMidiTarget, setIsfValue, updateDeckPedal, setDeckPedalParam],
+    [fireMidiTarget, setIsfValue, updateDeckPedal, setDeckPedalParam, updateMapping, selectedCorner],
   )
 
   // Note-on fires the same scene/overlay targets at full value.
@@ -737,6 +855,43 @@ function ControlView() {
     return () => window.clearInterval(id)
   }, [autopilot, autopilotBars, tempo.secondsPerBar, fireNextScene])
 
+  // v0.5 mapping: arrow keys nudge the selected corner while Map
+  // mode is on (Shift = coarse). Ignored while typing in a field.
+  useEffect(() => {
+    if (!mapMode) return
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA')
+      ) {
+        return
+      }
+      if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return
+      e.preventDefault()
+      const step = e.shiftKey ? 0.01 : 0.002
+      const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0
+      const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0
+      updateMapping((m) => ({
+        ...m,
+        surfaces: m.surfaces.map((s) =>
+          s.id === m.selectedId
+            ? {
+                ...s,
+                corners: s.corners.map((c, i) =>
+                  i === selectedCorner
+                    ? { x: Math.min(1, Math.max(0, c.x + dx)), y: Math.min(1, Math.max(0, c.y + dy)) }
+                    : c,
+                ) as MapSurface['corners'],
+              }
+            : s,
+        ),
+      }))
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [mapMode, selectedCorner, updateMapping])
+
   // Preview render loop: deck thumbnails + mix preview, relay state
   // to the output window every frame.
   useEffect(() => {
@@ -822,11 +977,25 @@ function ControlView() {
           }
         }
       })
-      mixRenderer.presentMix(
-        crossfadeRef.current,
-        decksRef.current[0].opacity,
-        decksRef.current[1].opacity,
-      )
+      // v0.5 mapping: mix into the mapping texture, then draw each
+      // surface warped (same path as the output window, below).
+      const mapEff = mappingRef.current.enabled
+        ? effectiveMapping(mappingRef.current, time, aud.beat)
+        : null
+      if (mapEff && mapEff.surfaces.length > 0) {
+        mixRenderer.renderMixToTexture(
+          crossfadeRef.current,
+          decksRef.current[0].opacity,
+          decksRef.current[1].opacity,
+        )
+        mixRenderer.presentMapped(mapEff.surfaces, mapEff.testPattern)
+      } else {
+        mixRenderer.presentMix(
+          crossfadeRef.current,
+          decksRef.current[0].opacity,
+          decksRef.current[1].opacity,
+        )
+      }
 
       // Relay to the output window (shader source only when it changes
       // — the output window caches it by shaderId).
@@ -858,6 +1027,7 @@ function ControlView() {
         decks: deckStates,
         crossfade: crossfadeRef.current,
         overlay: overlayRef.current,
+        mapping: mappingRef.current,
         videoTimes: [video.videoTime(0), video.videoTime(1)],
         videoPlaying: [decksRef.current[0].playing, decksRef.current[1].playing],
       }
@@ -1063,7 +1233,7 @@ function ControlView() {
     <div className="app">
       <header className="deck-header">
         <div className="tape-slot" aria-hidden><span className="tape-label">BTVJ • VHS</span></div>
-        <h1>BTVJ <span className="version">v0.4.2</span></h1>
+        <h1>BTVJ <span className="version">v0.5.0</span></h1>
         <span className="hint">
           {hasBridge ? 'Electron' : 'Browser preview — output window, MIDI + mic still work, NDI needs the app'}
         </span>
@@ -1072,6 +1242,24 @@ function ControlView() {
           <span><span className="led led-green" />SP</span>
           <span><span className="led led-amber" />HI-FI</span>
         </span>
+        {view === 'performance' && (
+          <button
+            className={`settings-button ${mapMode ? 'map-active' : ''}`}
+            onClick={() => {
+              const next = !mapMode
+              setMapMode(next)
+              // Turning Map on also turns the warp on, so you see the
+              // corners move as you drag them. Turning it off leaves
+              // the mapping enabled as it was.
+              if (next && !mappingRef.current.enabled) {
+                setMapping({ ...mappingRef.current, enabled: true })
+              }
+            }}
+            title="Map mode: drag the corners on the preview to pin the output to a surface. Arrow keys nudge the selected corner."
+          >
+            {mapMode ? '◈ Mapping…' : '◈ Map'}
+          </button>
+        )}
         {view === 'performance' ? (
           <button className="settings-button" onClick={() => setView('settings')}>
             ⚙ Settings
@@ -1095,6 +1283,37 @@ function ControlView() {
             </div>
             <OverlayView overlay={overlay} />
             <div className="scanlines" aria-hidden />
+            {mapMode && (
+              <MapWireframe
+                mapping={mapping}
+                selectedCorner={selectedCorner}
+                onSelectCorner={setSelectedCorner}
+                onMoveCorner={(i, c) => {
+                  updateMapping((m) => ({
+                    ...m,
+                    surfaces: m.surfaces.map((s) =>
+                      s.id === m.selectedId
+                        ? {
+                            ...s,
+                            corners: s.corners.map((cc, j) => (j === i ? c : cc)) as MapSurface['corners'],
+                          }
+                        : s,
+                    ),
+                  }))
+                }}
+                polyAddMode={polyAddMode}
+                onAddPolyPoint={(c) => {
+                  updateMapping((m) => ({
+                    ...m,
+                    surfaces: m.surfaces.map((s) =>
+                      s.id === m.selectedId && s.mask.points.length < 8
+                        ? { ...s, mask: { ...s.mask, shape: 'polygon' as MaskShapeKind, points: [...s.mask.points, c] } }
+                        : s,
+                    ),
+                  }))
+                }}
+              />
+            )}
           </div>
           <div className="deck-thumbs">
             <div className="deck-thumb">
@@ -1159,6 +1378,151 @@ function ControlView() {
             </span>
           </div>
           </div>
+          {mapMode && selectedSurface && (
+            <div className="map-bar">
+              <div className="row">
+                <strong>Mapping</strong>
+                <select
+                  value={mapping.selectedId ?? ''}
+                  onChange={(e) =>
+                    updateMapping((m) => ({ ...m, selectedId: e.target.value }))
+                  }
+                  aria-label="Mapping surface"
+                >
+                  {mapping.surfaces.map((s) => (
+                    <option key={s.id} value={s.id}>{s.name}</option>
+                  ))}
+                </select>
+                <span className="status">Corner:</span>
+                {(['TL', 'TR', 'BR', 'BL'] as const).map((label, i) => {
+                  const target = `map:select:${i}`
+                  const learning = midi.learnTarget === target
+                  return (
+                    <button
+                      key={i}
+                      className={selectedCorner === i ? 'map-corner-sel' : ''}
+                      onClick={() => setSelectedCorner(i)}
+                      title={`${label} corner — drag its handle on the preview, or nudge with arrow keys`}
+                    >
+                      {label}
+                    </button>
+                  )
+                })}
+                <button
+                  className={midi.learnTarget === `map:select:${selectedCorner}` ? 'learn active' : 'learn'}
+                  onClick={() =>
+                    midi.setLearnTarget(
+                      midi.learnTarget === `map:select:${selectedCorner}` ? null : `map:select:${selectedCorner}`,
+                    )
+                  }
+                  title="MIDI Learn: click, then hit a pad — that pad will select the currently selected corner"
+                >
+                  Learn corner
+                </button>
+                <select
+                  value=""
+                  onChange={(e) => {
+                    if (!e.target.value) return
+                    const { corners, curl } = presetCorners(e.target.value as MapPreset)
+                    updateSelectedSurface({ corners, curl })
+                  }}
+                  aria-label="Keystone / perspective preset"
+                >
+                  <option value="">Preset…</option>
+                  {MAP_PRESETS.map((p) => (
+                    <option key={p.id} value={p.id}>{p.label}</option>
+                  ))}
+                </select>
+                <select
+                  value={mapping.testPattern}
+                  onChange={(e) =>
+                    updateMapping((m) => ({ ...m, testPattern: e.target.value as TestPattern }))
+                  }
+                  aria-label="Test pattern"
+                >
+                  <option value="off">Test: off</option>
+                  <option value="grid">Test: grid</option>
+                  <option value="checker">Test: checkerboard</option>
+                  <option value="crosshair">Test: crosshair</option>
+                </select>
+              </div>
+              <div className="row">
+                <label>Wobble</label>
+                <input
+                  type="range" min={0} max={1} step={0.01} value={selectedSurface.wobble}
+                  onChange={(e) => updateSelectedSurface({ wobble: Number(e.target.value) })}
+                  aria-label="Worn-tape wobble"
+                />
+                <span className="value">{selectedSurface.wobble.toFixed(2)}</span>
+                <label>Beat-warp</label>
+                <input
+                  type="range" min={0} max={1} step={0.01} value={selectedSurface.beatWarp}
+                  onChange={(e) => updateSelectedSurface({ beatWarp: Number(e.target.value) })}
+                  aria-label="Beat-warp amount"
+                />
+                <span className="value">{selectedSurface.beatWarp.toFixed(2)}</span>
+                <button
+                  className={midi.learnTarget === 'map:warp' ? 'learn active' : 'learn'}
+                  onClick={() => midi.setLearnTarget(midi.learnTarget === 'map:warp' ? null : 'map:warp')}
+                  title="MIDI Learn: move a knob to pull the selected corner live"
+                >
+                  {midi.learnTarget === 'map:warp' ? 'Move a knob…' : 'Learn warp'}
+                </button>
+                <label className="toggle">
+                  <input
+                    type="checkbox"
+                    checked={mapping.enabled}
+                    onChange={(e) => updateMapping((m) => ({ ...m, enabled: e.target.checked }))}
+                  />{' '}
+                  Mapping on
+                </label>
+                <span className="status">Drag corners on the preview · arrow keys nudge · full setup in Settings → Mapping</span>
+              </div>
+              <div className="row">
+                <input
+                  type="text"
+                  placeholder="Tape name…"
+                  value={tapeName}
+                  onChange={(e) => setTapeName(e.target.value)}
+                />
+                <button
+                  onClick={() => {
+                    const tape = newTape(tapeName, mappingRef.current, tapes.length)
+                    const next = [...tapes, tape]
+                    setTapes(next)
+                    saveTapes(next)
+                    setTapeName('')
+                  }}
+                >
+                  📼 Save as tape
+                </button>
+                {tapes.length > 0 && (
+                  <>
+                    <select
+                      id="map-tape-select"
+                      defaultValue=""
+                      aria-label="Slot in a saved mapping tape"
+                    >
+                      <option value="">Slot in a tape…</option>
+                      {tapes.map((t) => (
+                        <option key={t.id} value={t.id}>{t.name}</option>
+                      ))}
+                    </select>
+                    <button
+                      onClick={() => {
+                        const sel = document.getElementById('map-tape-select') as HTMLSelectElement | null
+                        const tape = tapes.find((t) => t.id === sel?.value)
+                        if (!tape) return
+                        setMapping(JSON.parse(JSON.stringify(tape.mapping)) as MappingState)
+                      }}
+                    >
+                      Slot in
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
         </section>
 
         <section className="panel decks-panel">
@@ -1776,6 +2140,404 @@ function ControlView() {
           </p>
         </section>
 
+        <section className="panel mapping-panel">
+          <h2>Mapping — Projection</h2>
+          <p className="note">
+            Corner-pin the output to real surfaces. The warp is a real
+            homography in the output pass — the mix is drawn through
+            each surface&apos;s four corners, so it works on the
+            projector, not just in the preview. Mapping is saved with
+            each scene, so a venue&apos;s mapping comes back with the
+            look. Full corner dragging happens on the performance
+            screen with the ◈ Map toggle.
+          </p>
+          <div className="row">
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={mapping.enabled}
+                onChange={(e) => updateMapping((m) => ({ ...m, enabled: e.target.checked }))}
+              />{' '}
+              Mapping on
+            </label>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={mapping.showWireframe}
+                onChange={(e) => updateMapping((m) => ({ ...m, showWireframe: e.target.checked }))}
+              />{' '}
+              Show wireframe
+            </label>
+            <span className="status">
+              {mapping.surfaces.filter((s) => s.enabled).length} of {mapping.surfaces.length} surface(s) live
+            </span>
+            <button
+              onClick={() => {
+                const s = validSurface(null, `Surface ${mapping.surfaces.length + 1}`)
+                updateMapping((m) => ({ ...m, surfaces: [...m.surfaces, s], selectedId: s.id }))
+              }}
+            >
+              ＋ Add surface
+            </button>
+          </div>
+          <div className="surface-list">
+            {mapping.surfaces.map((s) => (
+              <div
+                key={s.id}
+                className={`surface-row ${s.id === mapping.selectedId ? 'surface-active' : ''}`}
+              >
+                <input
+                  type="text"
+                  value={s.name}
+                  onChange={(e) =>
+                    updateMapping((m) => ({
+                      ...m,
+                      surfaces: m.surfaces.map((x) => (x.id === s.id ? { ...x, name: e.target.value } : x)),
+                    }))
+                  }
+                  aria-label="Surface name"
+                />
+                <label className="toggle">
+                  <input
+                    type="checkbox"
+                    checked={s.enabled}
+                    onChange={(e) =>
+                      updateMapping((m) => ({
+                        ...m,
+                        surfaces: m.surfaces.map((x) => (x.id === s.id ? { ...x, enabled: e.target.checked } : x)),
+                      }))
+                    }
+                  />{' '}
+                  On
+                </label>
+                <select
+                  value={s.source}
+                  onChange={(e) =>
+                    updateMapping((m) => ({
+                      ...m,
+                      surfaces: m.surfaces.map((x) =>
+                        x.id === s.id ? { ...x, source: e.target.value as MapSurface['source'] } : x,
+                      ),
+                    }))
+                  }
+                  aria-label="Surface source"
+                >
+                  <option value="mix">Mix (both decks)</option>
+                  <option value="deckA">Deck A only</option>
+                  <option value="deckB">Deck B only</option>
+                </select>
+                <button onClick={() => updateMapping((m) => ({ ...m, selectedId: s.id }))}>
+                  {s.id === mapping.selectedId ? 'Selected ✓' : 'Edit'}
+                </button>
+                <button
+                  disabled={mapping.surfaces.length <= 1}
+                  onClick={() =>
+                    updateMapping((m) => {
+                      const next = m.surfaces.filter((x) => x.id !== s.id)
+                      return { ...m, surfaces: next, selectedId: next[0]?.id ?? null }
+                    })
+                  }
+                >
+                  ✕
+                </button>
+              </div>
+            ))}
+          </div>
+          {selectedSurface && (
+            <>
+              <h3>Surface — {selectedSurface.name}</h3>
+              <div className="param-row">
+                <label>Brightness</label>
+                <input
+                  type="range" min={0} max={2} step={0.01} value={selectedSurface.brightness}
+                  onChange={(e) => updateSelectedSurface({ brightness: Number(e.target.value) })}
+                />
+                <span className="value">{selectedSurface.brightness.toFixed(2)}</span>
+                <label>Gamma</label>
+                <input
+                  type="range" min={0.25} max={3} step={0.01} value={selectedSurface.gamma}
+                  onChange={(e) => updateSelectedSurface({ gamma: Number(e.target.value) })}
+                />
+                <span className="value">{selectedSurface.gamma.toFixed(2)}</span>
+              </div>
+              <div className="param-row">
+                <label>CRT curl</label>
+                <input
+                  type="range" min={0} max={1} step={0.01} value={selectedSurface.curl}
+                  onChange={(e) => updateSelectedSurface({ curl: Number(e.target.value) })}
+                />
+                <span className="value">{selectedSurface.curl.toFixed(2)}</span>
+                <span className="status">Barrel distortion, PVM-style — same curve as the Scanlines pedal.</span>
+              </div>
+              <div className="param-row">
+                <label>Edge blend L</label>
+                <input
+                  type="range" min={0} max={0.5} step={0.01} value={selectedSurface.blend.left}
+                  onChange={(e) => updateSelectedSurface({ blend: { ...selectedSurface.blend, left: Number(e.target.value) } })}
+                />
+                <span className="value">{selectedSurface.blend.left.toFixed(2)}</span>
+                <label>Edge blend R</label>
+                <input
+                  type="range" min={0} max={0.5} step={0.01} value={selectedSurface.blend.right}
+                  onChange={(e) => updateSelectedSurface({ blend: { ...selectedSurface.blend, right: Number(e.target.value) } })}
+                />
+                <span className="value">{selectedSurface.blend.right.toFixed(2)}</span>
+              </div>
+              <div className="param-row">
+                <label>Edge blend T</label>
+                <input
+                  type="range" min={0} max={0.5} step={0.01} value={selectedSurface.blend.top}
+                  onChange={(e) => updateSelectedSurface({ blend: { ...selectedSurface.blend, top: Number(e.target.value) } })}
+                />
+                <span className="value">{selectedSurface.blend.top.toFixed(2)}</span>
+                <label>Edge blend B</label>
+                <input
+                  type="range" min={0} max={0.5} step={0.01} value={selectedSurface.blend.bottom}
+                  onChange={(e) => updateSelectedSurface({ blend: { ...selectedSurface.blend, bottom: Number(e.target.value) } })}
+                />
+                <span className="value">{selectedSurface.blend.bottom.toFixed(2)}</span>
+              </div>
+              <p className="note">
+                Edge blend fades the picture to black at that edge of the surface — overlap two
+                projectors on the same wall and the seam disappears into the fade.
+              </p>
+              <h3>Mask — {selectedSurface.name}</h3>
+              <div className="param-row">
+                <label>Mask source</label>
+                <select
+                  value={selectedSurface.mask.source}
+                  onChange={(e) =>
+                    updateSelectedSurface({
+                      mask: { ...selectedSurface.mask, source: e.target.value as MaskSource },
+                    })
+                  }
+                >
+                  <option value="shape">Shape (rect / ellipse / polygon)</option>
+                  <option value="luma">Luma key — this picture&apos;s brightness</option>
+                  <option value="deckA">Deck A as the mask</option>
+                  <option value="deckB">Deck B as the mask</option>
+                </select>
+                <label className="toggle">
+                  <input
+                    type="checkbox"
+                    checked={selectedSurface.mask.invert}
+                    onChange={(e) =>
+                      updateSelectedSurface({ mask: { ...selectedSurface.mask, invert: e.target.checked } })
+                    }
+                  />{' '}
+                  Invert
+                </label>
+                <label>Feather</label>
+                <input
+                  type="range" min={0} max={0.25} step={0.005} value={selectedSurface.mask.feather}
+                  onChange={(e) =>
+                    updateSelectedSurface({ mask: { ...selectedSurface.mask, feather: Number(e.target.value) } })
+                  }
+                />
+                <span className="value">{selectedSurface.mask.feather.toFixed(3)}</span>
+              </div>
+              {selectedSurface.mask.source === 'shape' && (
+                <>
+                  <div className="param-row">
+                    <label>Shape</label>
+                    <select
+                      value={selectedSurface.mask.shape}
+                      onChange={(e) =>
+                        updateSelectedSurface({
+                          mask: { ...selectedSurface.mask, shape: e.target.value as MaskShapeKind },
+                        })
+                      }
+                    >
+                      <option value="none">None</option>
+                      <option value="rect">Rectangle</option>
+                      <option value="ellipse">Ellipse</option>
+                      <option value="polygon">Polygon</option>
+                    </select>
+                  </div>
+                  {selectedSurface.mask.shape === 'rect' && (
+                    <div className="param-row">
+                      <label>X</label>
+                      <input type="range" min={0} max={1} step={0.01} value={selectedSurface.mask.rect.x}
+                        onChange={(e) => updateSelectedSurface({ mask: { ...selectedSurface.mask, rect: { ...selectedSurface.mask.rect, x: Number(e.target.value) } } })} />
+                      <label>Y</label>
+                      <input type="range" min={0} max={1} step={0.01} value={selectedSurface.mask.rect.y}
+                        onChange={(e) => updateSelectedSurface({ mask: { ...selectedSurface.mask, rect: { ...selectedSurface.mask.rect, y: Number(e.target.value) } } })} />
+                      <label>W</label>
+                      <input type="range" min={0.05} max={1} step={0.01} value={selectedSurface.mask.rect.w}
+                        onChange={(e) => updateSelectedSurface({ mask: { ...selectedSurface.mask, rect: { ...selectedSurface.mask.rect, w: Number(e.target.value) } } })} />
+                      <label>H</label>
+                      <input type="range" min={0.05} max={1} step={0.01} value={selectedSurface.mask.rect.h}
+                        onChange={(e) => updateSelectedSurface({ mask: { ...selectedSurface.mask, rect: { ...selectedSurface.mask.rect, h: Number(e.target.value) } } })} />
+                    </div>
+                  )}
+                  {selectedSurface.mask.shape === 'ellipse' && (
+                    <div className="param-row">
+                      <label>CX</label>
+                      <input type="range" min={0} max={1} step={0.01} value={selectedSurface.mask.ellipse.cx}
+                        onChange={(e) => updateSelectedSurface({ mask: { ...selectedSurface.mask, ellipse: { ...selectedSurface.mask.ellipse, cx: Number(e.target.value) } } })} />
+                      <label>CY</label>
+                      <input type="range" min={0} max={1} step={0.01} value={selectedSurface.mask.ellipse.cy}
+                        onChange={(e) => updateSelectedSurface({ mask: { ...selectedSurface.mask, ellipse: { ...selectedSurface.mask.ellipse, cy: Number(e.target.value) } } })} />
+                      <label>RX</label>
+                      <input type="range" min={0.05} max={0.5} step={0.01} value={selectedSurface.mask.ellipse.rx}
+                        onChange={(e) => updateSelectedSurface({ mask: { ...selectedSurface.mask, ellipse: { ...selectedSurface.mask.ellipse, rx: Number(e.target.value) } } })} />
+                      <label>RY</label>
+                      <input type="range" min={0.05} max={0.5} step={0.01} value={selectedSurface.mask.ellipse.ry}
+                        onChange={(e) => updateSelectedSurface({ mask: { ...selectedSurface.mask, ellipse: { ...selectedSurface.mask.ellipse, ry: Number(e.target.value) } } })} />
+                    </div>
+                  )}
+                  {selectedSurface.mask.shape === 'polygon' && (
+                    <>
+                      <p className="note">
+                        {selectedSurface.mask.points.length} point(s) — click on the preview in Map
+                        mode to add points (up to 8), or remove them here.
+                      </p>
+                      <div className="row">
+                        <button
+                          onClick={() => {
+                            setPolyAddMode(true)
+                            setMapMode(true)
+                            setView('performance')
+                          }}
+                        >
+                          {polyAddMode ? 'Click the preview to add points…' : 'Add points on preview'}
+                        </button>
+                        <button
+                          onClick={() => {
+                            setPolyAddMode(false)
+                            updateSelectedSurface({
+                              mask: {
+                                ...selectedSurface.mask,
+                                points: selectedSurface.mask.points.slice(0, -1),
+                              },
+                            })
+                          }}
+                          disabled={selectedSurface.mask.points.length <= 3}
+                        >
+                          Remove last point
+                        </button>
+                      </div>
+                      <div className="row">
+                        {selectedSurface.mask.points.map((p, i) => (
+                          <span key={i} className="status">
+                            {i + 1}: {p.x.toFixed(2)}, {p.y.toFixed(2)}
+                          </span>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </>
+              )}
+              {(selectedSurface.mask.source === 'luma' ||
+                selectedSurface.mask.source === 'deckA' ||
+                selectedSurface.mask.source === 'deckB') && (
+                <div className="param-row">
+                  <label>Threshold</label>
+                  <input
+                    type="range" min={0} max={1} step={0.01} value={selectedSurface.mask.threshold}
+                    onChange={(e) =>
+                      updateSelectedSurface({ mask: { ...selectedSurface.mask, threshold: Number(e.target.value) } })
+                    }
+                  />
+                  <span className="value">{selectedSurface.mask.threshold.toFixed(2)}</span>
+                  <label>Softness</label>
+                  <input
+                    type="range" min={0} max={0.5} step={0.01} value={selectedSurface.mask.softness}
+                    onChange={(e) =>
+                      updateSelectedSurface({ mask: { ...selectedSurface.mask, softness: Number(e.target.value) } })
+                    }
+                  />
+                  <span className="value">{selectedSurface.mask.softness.toFixed(2)}</span>
+                  <span className="status">
+                    {selectedSurface.mask.source === 'luma'
+                      ? 'Keeps the bright parts of this surface’s own picture; dark parts go black.'
+                      : 'Uses the other deck’s picture as a live key — move the deck and the mask moves.'}
+                  </span>
+                </div>
+              )}
+              <h3>Quirky warp — {selectedSurface.name}</h3>
+              <div className="param-row">
+                <label>Worn tape</label>
+                <input
+                  type="range" min={0} max={1} step={0.01} value={selectedSurface.wobble}
+                  onChange={(e) => updateSelectedSurface({ wobble: Number(e.target.value) })}
+                />
+                <span className="value">{selectedSurface.wobble.toFixed(2)}</span>
+                <span className="status">The quad drifts and jumps like a bad VHS — on purpose.</span>
+              </div>
+              <div className="param-row">
+                <label>Beat-warp</label>
+                <input
+                  type="range" min={0} max={1} step={0.01} value={selectedSurface.beatWarp}
+                  onChange={(e) => updateSelectedSurface({ beatWarp: Number(e.target.value) })}
+                />
+                <span className="value">{selectedSurface.beatWarp.toFixed(2)}</span>
+                <span className="status">Corners breathe on the beat. Subtle at 0.2, wild at 1.</span>
+              </div>
+            </>
+          )}
+          <h3>Mapping tapes</h3>
+          <p className="note">
+            Save a whole mapping as a tape, spine label and all. Slot a tape in and the venue&apos;s
+            mapping is back — corners, masks, blend, the lot.
+          </p>
+          <div className="row">
+            <input
+              type="text"
+              placeholder="Tape name… (e.g. Crown — main wall)"
+              value={tapeName}
+              onChange={(e) => setTapeName(e.target.value)}
+            />
+            <button
+              onClick={() => {
+                const tape = newTape(tapeName, mappingRef.current, tapes.length)
+                const next = [...tapes, tape]
+                setTapes(next)
+                saveTapes(next)
+                setTapeName('')
+              }}
+            >
+              📼 Save current mapping as tape
+            </button>
+          </div>
+          {tapes.length === 0 ? (
+            <p className="note">No tapes yet — save one and it will live here.</p>
+          ) : (
+            <div className="library-list">
+              {tapes.map((t) => (
+                <div className="library-row tape-row" key={t.id}>
+                  <span
+                    className="tape-spine"
+                    style={{ background: t.colour }}
+                    aria-hidden
+                  />
+                  <div className="library-info">
+                    <strong>{t.name}</strong>
+                    <span className="library-meta">
+                      {t.mapping.surfaces.length} surface(s)
+                      {t.created ? ` · ${new Date(t.created).toLocaleDateString()}` : ''}
+                    </span>
+                  </div>
+                  <button
+                    onClick={() => setMapping(JSON.parse(JSON.stringify(t.mapping)) as MappingState)}
+                  >
+                    Slot in
+                  </button>
+                  <button
+                    onClick={() => {
+                      const next = tapes.filter((x) => x.id !== t.id)
+                      setTapes(next)
+                      saveTapes(next)
+                    }}
+                  >
+                    Eject ✕
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
         <section className="panel output-panel">
           <h2>Output — Transport</h2>
           <div className="row transport-row">
@@ -1844,6 +2606,119 @@ function ControlView() {
         </section>
       </div>
     </div>
+  )
+}
+
+/** v0.5 mapping wireframe: the warp quads + draggable corner
+ *  handles drawn over the preview canvas (Map mode only). The SVG
+ *  viewBox is 160x90 to match the 16:9 canvas, so the handles stay
+ *  round. Corners are in output UV (0..1); dragging converts the
+ *  pointer position back to UV via the SVG's own bounding box. */
+function MapWireframe({
+  mapping,
+  selectedCorner,
+  onSelectCorner,
+  onMoveCorner,
+  polyAddMode,
+  onAddPolyPoint,
+}: {
+  mapping: MappingState
+  selectedCorner: number
+  onSelectCorner: (i: number) => void
+  onMoveCorner: (i: number, c: MapCorner) => void
+  polyAddMode: boolean
+  onAddPolyPoint: (c: MapCorner) => void
+}) {
+  const svgRef = useRef<SVGSVGElement>(null)
+  const dragRef = useRef<number | null>(null)
+  const toUv = (e: { clientX: number; clientY: number }): MapCorner => {
+    const rect = svgRef.current?.getBoundingClientRect()
+    if (!rect) return { x: 0.5, y: 0.5 }
+    return {
+      x: Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width)),
+      y: Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height)),
+    }
+  }
+  const selected = mapping.surfaces.find((s) => s.id === mapping.selectedId) ?? null
+  return (
+    <svg
+      ref={svgRef}
+      className="map-wireframe"
+      viewBox="0 0 160 90"
+      preserveAspectRatio="none"
+      aria-label="Mapping wireframe — drag the corner handles to pin the output"
+      onPointerMove={(e) => {
+        if (dragRef.current === null) return
+        onMoveCorner(dragRef.current, toUv(e))
+      }}
+      onPointerUp={() => {
+        dragRef.current = null
+      }}
+      onPointerLeave={() => {
+        dragRef.current = null
+      }}
+      onClick={(e) => {
+        if (!polyAddMode) return
+        onAddPolyPoint(toUv(e))
+      }}
+    >
+      {mapping.surfaces
+        .filter((s) => s.enabled)
+        .map((s) => {
+          const pts = s.corners.map((c) => `${c.x * 160},${c.y * 90}`).join(' ')
+          const isSel = selected?.id === s.id
+          const cx = (s.corners.reduce((a, c) => a + c.x, 0) / 4) * 160
+          const cy = (s.corners.reduce((a, c) => a + c.y, 0) / 4) * 90
+          return (
+            <g key={s.id}>
+              <polygon
+                points={pts}
+                fill={isSel ? 'rgba(242,197,49,0.10)' : 'rgba(255,255,255,0.04)'}
+                stroke={isSel ? '#f2c531' : '#9a9aa2'}
+                strokeWidth={isSel ? 1.2 : 0.8}
+                vectorEffect="non-scaling-stroke"
+              />
+              <text
+                x={cx}
+                y={cy}
+                className="map-wire-label"
+                textAnchor="middle"
+                dominantBaseline="middle"
+              >
+                {s.name}
+              </text>
+              {isSel &&
+                s.corners.map((c, i) => (
+                  <circle
+                    key={i}
+                    cx={c.x * 160}
+                    cy={c.y * 90}
+                    r={3.2}
+                    className={`map-handle ${i === selectedCorner ? 'map-handle-sel' : ''}`}
+                    onPointerDown={(e) => {
+                      e.stopPropagation()
+                      dragRef.current = i
+                      onSelectCorner(i)
+                      ;(e.target as Element).setPointerCapture(e.pointerId)
+                    }}
+                  >
+                    <title>{`Corner ${['top-left', 'top-right', 'bottom-right', 'bottom-left'][i]} — drag to pin, arrow keys nudge`}</title>
+                  </circle>
+                ))}
+              {isSel && s.mask.shape === 'polygon' && (
+                <polygon
+                  points={s.mask.points.map((p) => `${p.x * 160},${p.y * 90}`).join(' ')}
+                  fill="rgba(34,168,200,0.15)"
+                  stroke="#22a8c8"
+                  strokeWidth={1}
+                  strokeDasharray="3 2"
+                  vectorEffect="non-scaling-stroke"
+                />
+              )}
+            </g>
+          )
+        })}
+    </svg>
   )
 }
 

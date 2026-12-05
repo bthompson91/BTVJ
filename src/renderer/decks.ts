@@ -14,6 +14,7 @@
 import { newPedal, type PedalInstance } from './pedals'
 import type { IsfInput, IsfValue } from './isf'
 import type { Params } from './types'
+import { validateMapping, type MappingState } from './mapping'
 
 export type DeckSourceKind = 'shader' | 'clip' | 'camera'
 
@@ -162,6 +163,9 @@ export type Scene = {
   /** ISF input values for the shaders used in the decks, keyed by shader id. */
   isfValues: Record<string, Record<string, IsfValue>>
   overlay: OverlayState
+  /** v0.5: the mapping + mask set, so a venue's mapping comes back
+   *  with the look. Optional — older scenes have none. */
+  mapping?: MappingState
 }
 
 const SCENES_KEY = 'btvj.scenes'
@@ -185,6 +189,7 @@ export function loadScenes(): Scene[] {
           typeof s.crossfade === 'number' ? Math.min(1, Math.max(0, s.crossfade)) : 0,
         isfValues: s.isfValues ?? {},
         overlay: s.overlay ?? { ...DEFAULT_OVERLAY },
+        mapping: validateMapping(s.mapping) ?? undefined,
       }))
   } catch {
     return []

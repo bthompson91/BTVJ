@@ -36,6 +36,9 @@ export type VisualState = {
   crossfade?: number
   /** Text overlay on the output (and preview). */
   overlay?: import('./decks').OverlayState
+  /** v0.5: projection mapping state (surfaces, masks, test
+   *  pattern). The output window renders the same warp. */
+  mapping?: import('./mapping').MappingState
   /** Per-deck video clock (seconds) for clip sync in the output window. */
   videoTimes?: [number, number]
   /** Per-deck clip playing state. */

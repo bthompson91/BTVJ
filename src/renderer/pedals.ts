@@ -65,6 +65,7 @@ export type PedalType =
   | 'vignette'
   | 'scanlines'
   | 'huesat'
+  | 'mask'
 
 /** Audio DSP emulations vs picture (video FX) pedals. */
 export type PedalKind = 'audio' | 'video'
@@ -265,6 +266,19 @@ export const PEDAL_DEFS: PedalDef[] = [
       { key: 'saturation', label: 'Saturation', min: 0, max: 2, default: 1, step: 0.01 },
     ],
   },
+  {
+    type: 'mask',
+    kind: 'video',
+    label: 'Mask',
+    description:
+      'v0.5 — a mask as a pedal: cut the picture to a rectangle or ellipse, right in the chain. Bypass it like any pedal, reorder it, MIDI-toggle it. (Polygon masks live on a mapping surface, not in a pedal — see Mapping.)',
+    knobs: [
+      { key: 'shape', label: 'Shape (0 rect, 1 ellipse)', min: 0, max: 1, default: 0, step: 1 },
+      { key: 'feather', label: 'Feather', min: 0, max: 0.2, default: 0.02, step: 0.005 },
+      { key: 'size', label: 'Size', min: 0.1, max: 1, default: 0.8, step: 0.01 },
+      { key: 'invert', label: 'Invert (0/1)', min: 0, max: 1, default: 0, step: 1 },
+    ],
+  },
 ]
 
 /** GLSL type enum for a pedal slot (must match visuals.ts). */
@@ -286,6 +300,7 @@ export const PEDAL_TYPE_ID: Record<PedalType, number> = {
   vignette: 15,
   scanlines: 16,
   huesat: 17,
+  mask: 18,
 }
 
 export const MAX_PEDALS = 8

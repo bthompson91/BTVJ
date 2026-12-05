@@ -1,5 +1,10 @@
 import type { AudioLevels, Params } from './types'
 import {
+  homographyFromCorners,
+  type MapSurface,
+  type TestPattern,
+} from './mapping'
+import {
   PEDAL_TYPE_ID,
   pedalKnobValues,
   type PedalInstance,
@@ -256,6 +261,23 @@ vec4 applyPedal(int type, vec4 col, vec2 uv, float p0, float p1, float p2, float
     float l = dot(c, LUM);
     return vec4(mix(vec3(l), c, p1), col.a);
   }
+  if (type == 18) {
+    // mask pedal (v0.5): rect / ellipse cut-out of the picture.
+    // p0 = shape (0 rect, 1 ellipse), p1 = feather, p2 = size,
+    // p3 = invert (0/1). Outside the mask goes to black.
+    float m;
+    if (p0 < 0.5) {
+      vec2 d = abs(uv - 0.5) - vec2(p2 * 0.5, p2 * 0.5 * u_res.y / u_res.x);
+      float dist = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+      m = 1.0 - smoothstep(-p1, 0.0, dist);
+    } else {
+      vec2 d = (uv - 0.5) / vec2(p2 * 0.5, p2 * 0.5 * u_res.y / u_res.x);
+      float dist = length(d) - 1.0;
+      m = 1.0 - smoothstep(-p1 * 2.0, 0.0, dist);
+    }
+    if (p3 > 0.5) m = 1.0 - m;
+    return vec4(col.rgb * m, col.a);
+  }
   return col;
 }
 
@@ -310,6 +332,145 @@ void main() {
 }
 `
 
+// Mapping pass (v0.5): draw one surface's picture through a
+// homography warp. The mix (or one deck) is sampled at the
+// un-warped UV: dest = H * src, so src = inverse(H) * dest.
+// Masks, CRT curl, edge blend, brightness/gamma and the test
+// pattern all run in this pass, per surface. Outside the quad the
+// fragment is discarded (the canvas is cleared black first).
+const MAP_FRAG = `#version 300 es
+precision highp float;
+out vec4 outColor;
+uniform sampler2D u_tex;
+uniform sampler2D u_maskTex;
+uniform vec2 u_res;
+uniform mat3 u_homo;
+uniform int u_maskSource;   // 0 shape, 1 luma, 2 deck mask texture
+uniform int u_maskShape;    // 0 none, 1 rect, 2 ellipse, 3 polygon
+uniform vec4 u_maskRect;    // x, y, w, h
+uniform vec4 u_maskEllipse; // cx, cy, rx, ry
+uniform vec2 u_maskPoly[8];
+uniform int u_maskPolyCount;
+uniform float u_maskFeather;
+uniform float u_maskInvert;
+uniform float u_maskThreshold;
+uniform float u_maskSoft;
+uniform float u_brightness;
+uniform float u_gamma;
+uniform int u_testPattern;  // 0 off, 1 grid, 2 checker, 3 crosshair
+uniform float u_curl;
+uniform vec4 u_blend;       // left, right, top, bottom widths
+
+const vec3 LUM = vec3(0.2126, 0.7152, 0.0722);
+
+float segDist(vec2 p, vec2 a, vec2 b) {
+  vec2 pa = p - a;
+  vec2 ba = b - a;
+  float h = clamp(dot(pa, ba) / max(dot(ba, ba), 0.000001), 0.0, 1.0);
+  return length(pa - ba * h);
+}
+
+float polyMask(vec2 uv) {
+  // Winding test + min distance to any edge (for the feather).
+  bool inside = false;
+  float mind = 10.0;
+  for (int i = 0; i < 8; i++) {
+    if (i >= u_maskPolyCount) break;
+    vec2 a = u_maskPoly[i];
+    vec2 b = u_maskPoly[(i + 1) % u_maskPolyCount];
+    mind = min(mind, segDist(uv, a, b));
+    if ((a.y > uv.y) != (b.y > uv.y)) {
+      float xint = a.x + (uv.y - a.y) * (b.x - a.x) / (b.y - a.y);
+      if (uv.x < xint) inside = !inside;
+    }
+  }
+  float d = inside ? mind : -mind;
+  return smoothstep(-u_maskFeather, 0.0, d);
+}
+
+float shapeMask(vec2 uv) {
+  if (u_maskShape == 1) {
+    vec2 d = abs(uv - vec2(u_maskRect.x + u_maskRect.z * 0.5, u_maskRect.y + u_maskRect.w * 0.5))
+             - u_maskRect.zw * 0.5;
+    float dist = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+    return 1.0 - smoothstep(-u_maskFeather, 0.0, dist);
+  }
+  if (u_maskShape == 2) {
+    vec2 d = (uv - u_maskEllipse.xy) / u_maskEllipse.zw;
+    float dist = length(d) - 1.0;
+    return 1.0 - smoothstep(-u_maskFeather * 2.0, 0.0, dist);
+  }
+  if (u_maskShape == 3) return polyMask(uv);
+  return 1.0;
+}
+
+vec3 testPattern(vec2 uv, vec3 base) {
+  if (u_testPattern == 1) {
+    // Grid: lines every 0.1 UV, brighter every 0.5, corners marked.
+    vec2 g = abs(fract(uv * 10.0) - 0.5);
+    float line = step(0.46, max(g.x, g.y));
+    vec2 g5 = abs(fract(uv * 2.0) - 0.5);
+    float major = step(0.48, max(g5.x, g5.y));
+    vec3 c = base * 0.15 + vec3(line * 0.5 + major * 0.5);
+    float corner = step(0.92, max(abs(uv.x - 0.5), abs(uv.y - 0.5))) * 0.0;
+    return c + vec3(corner);
+  }
+  if (u_testPattern == 2) {
+    vec2 c = floor(uv * 10.0);
+    float chk = mod(c.x + c.y, 2.0);
+    return mix(vec3(0.08), vec3(0.9), chk);
+  }
+  // Crosshair: centre lines + rings, so you can see the centre move.
+  float cx = 1.0 - smoothstep(0.0, 0.006, abs(uv.x - 0.5));
+  float cy = 1.0 - smoothstep(0.0, 0.006, abs(uv.y - 0.5));
+  float r = length(uv - 0.5);
+  float ring = 1.0 - smoothstep(0.0, 0.01, abs(r - 0.25));
+  float ring2 = 1.0 - smoothstep(0.0, 0.01, abs(r - 0.45));
+  return base * 0.12 + vec3(max(max(cx, cy), max(ring, ring2)) * 0.85);
+}
+
+void main() {
+  vec2 dest = gl_FragCoord.xy / u_res;
+  vec3 s = inverse(u_homo) * vec3(dest, 1.0);
+  vec2 uv = s.xy / s.z;
+  if (s.z < 0.0001 || uv.x < -0.02 || uv.x > 1.02 || uv.y < -0.02 || uv.y > 1.02) discard;
+  // CRT curl: barrel distortion on the source UV (PVM-style).
+  if (u_curl > 0.001) {
+    vec2 cc = uv - 0.5;
+    uv = uv + cc * dot(cc, cc) * u_curl * 0.35;
+  }
+  vec3 col = texture(u_tex, uv).rgb;
+  if (u_testPattern > 0) col = testPattern(uv, col);
+
+  // Mask.
+  float m = 1.0;
+  if (u_maskSource == 0) {
+    m = shapeMask(uv);
+  } else if (u_maskSource == 1) {
+    float l = dot(col, LUM);
+    m = smoothstep(u_maskThreshold - u_maskSoft, u_maskThreshold + u_maskSoft, l);
+  } else {
+    vec3 mc = texture(u_maskTex, uv).rgb;
+    float l = dot(mc, LUM);
+    m = smoothstep(u_maskThreshold - u_maskSoft, u_maskThreshold + u_maskSoft, l);
+  }
+  if (u_maskInvert > 0.5) m = 1.0 - m;
+  col *= m;
+
+  // Edge blend: fade to black at the quad's source edges (overlap zone).
+  float b = 1.0;
+  b *= smoothstep(0.0, max(u_blend.x, 0.001), uv.x);
+  b *= smoothstep(1.0, 1.0 - max(u_blend.y, 0.001), uv.x);
+  b *= smoothstep(0.0, max(u_blend.z, 0.001), uv.y);
+  b *= smoothstep(1.0, 1.0 - max(u_blend.w, 0.001), uv.y);
+  col *= b;
+
+  col *= u_brightness;
+  col = pow(max(col, vec3(0.0)), vec3(1.0 / max(u_gamma, 0.01)));
+  outColor = vec4(col, 1.0);
+}
+`
+
 const BUILTIN_UNIFORMS = [
   'u_time', 'u_speed', 'u_hue', 'u_scale', 'u_brightness', 'u_strobe',
   'u_bass', 'u_mid', 'u_treble', 'u_beat', 'u_res',
@@ -321,6 +482,27 @@ const POST_UNIFORMS = [
   'u_pedalType', 'u_pedalOn', 'u_pedalWet',
   'u_pedalP0', 'u_pedalP1', 'u_pedalP2', 'u_pedalP3',
 ]
+
+/** One mapping surface, corners already warped for this frame
+ *  (wobble + beat-warp applied by the caller via mapping.ts). */
+export type MappedSurface = MapSurface & {
+  corners: [ { x: number; y: number }, { x: number; y: number }, { x: number; y: number }, { x: number; y: number } ]
+}
+
+const MAP_UNIFORMS = [
+  'u_tex', 'u_maskTex', 'u_res', 'u_homo',
+  'u_maskSource', 'u_maskShape', 'u_maskRect', 'u_maskEllipse',
+  'u_maskPoly', 'u_maskPolyCount', 'u_maskFeather', 'u_maskInvert',
+  'u_maskThreshold', 'u_maskSoft', 'u_brightness', 'u_gamma',
+  'u_testPattern', 'u_curl', 'u_blend',
+]
+
+const TEST_PATTERN_ID: Record<TestPattern, number> = {
+  off: 0,
+  grid: 1,
+  checker: 2,
+  crosshair: 3,
+}
 
 export type DeckRenderInput = {
   kind: 'shader' | 'clip' | 'camera'
@@ -351,6 +533,12 @@ export class VisualRenderer {
   private videoU: Record<string, WebGLUniformLocation | null> = {}
   private mixProg: WebGLProgram
   private mixU: Record<string, WebGLUniformLocation | null> = {}
+  private mapProg: WebGLProgram
+  private mapU: Record<string, WebGLUniformLocation | null> = {}
+  // v0.5 mapping: the mix rendered into its own texture, so each
+  // surface can draw it warped.
+  private mixTex: WebGLTexture | null = null
+  private mixFbo: WebGLFramebuffer | null = null
   private isfCache = new Map<string, IsfProgram>()
   private lastTime = 0
   private frameIndex = 0
@@ -376,6 +564,7 @@ export class VisualRenderer {
     this.postProg = this.link(VERT, POST_FRAG)
     this.videoProg = this.link(VERT, VIDEO_FRAG)
     this.mixProg = this.link(VERT, MIX_FRAG)
+    this.mapProg = this.link(VERT, MAP_FRAG)
     for (const name of BUILTIN_UNIFORMS) {
       this.builtinU[name] = gl.getUniformLocation(this.builtinProg, name)
     }
@@ -474,12 +663,14 @@ export class VisualRenderer {
   private ensureTargets(w: number, h: number) {
     if (w === this.targetW && h === this.targetH && this.sceneFbo[0]) return
     const gl = this.gl
-    const allTex = [...this.sceneTex, ...this.fbTex.flat(), ...this.videoTex]
-    const allFbo = [...this.sceneFbo, ...this.fbFbo.flat()]
+    const allTex = [...this.sceneTex, ...this.fbTex.flat(), ...this.videoTex, this.mixTex]
+    const allFbo = [...this.sceneFbo, ...this.fbFbo.flat(), this.mixFbo]
     for (const tex of allTex) if (tex) gl.deleteTexture(tex)
     for (const fbo of allFbo) if (fbo) gl.deleteFramebuffer(fbo)
     this.targetW = w
     this.targetH = h
+    this.mixTex = this.makeTexture(w, h)
+    this.mixFbo = this.makeFbo(this.mixTex)
     this.sceneTex = [this.makeTexture(w, h), this.makeTexture(w, h)]
     this.sceneFbo = [this.makeFbo(this.sceneTex[0]!), this.makeFbo(this.sceneTex[1]!)]
     this.fbTex = [
@@ -723,14 +914,16 @@ export class VisualRenderer {
     this.runPost(slot, input.pedals, input.audio, input.time, w, h)
   }
 
-  /**
-   * Mix the two rendered decks to the screen. xfade 0 = deck A only,
-   * 1 = deck B only. Deck opacities scale each side before the mix.
-   */
-  presentMix(xfade: number, opacityA: number, opacityB: number) {
+  /** Run the mix pass into the given framebuffer (null = screen). */
+  private runMix(
+    fbo: WebGLFramebuffer | null,
+    xfade: number,
+    opacityA: number,
+    opacityB: number,
+  ) {
     const gl = this.gl
     const { w, h } = this.sizeCanvas()
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
     gl.viewport(0, 0, w, h)
     gl.useProgram(this.mixProg)
     if (!this.mixU.u_a) {
@@ -752,6 +945,109 @@ export class VisualRenderer {
     gl.uniform1f(this.mixU.u_opB, opacityB)
     gl.uniform2f(this.mixU.u_res, w, h)
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+  }
+
+  /**
+   * Mix the two rendered decks to the screen. xfade 0 = deck A only,
+   * 1 = deck B only. Deck opacities scale each side before the mix.
+   */
+  presentMix(xfade: number, opacityA: number, opacityB: number) {
+    this.runMix(null, xfade, opacityA, opacityB)
+  }
+
+  /** v0.5: mix the two decks into the mapping texture instead of
+   *  the screen, so presentMapped can draw it warped per surface. */
+  renderMixToTexture(xfade: number, opacityA: number, opacityB: number) {
+    if (!this.mixFbo) return
+    this.runMix(this.mixFbo, xfade, opacityA, opacityB)
+  }
+
+  /**
+   * v0.5 mapping present: draw each enabled surface's picture
+   * through its homography warp, with mask / curl / blend /
+   * brightness / gamma / test pattern. Surfaces draw in order, so
+   * a later surface can overlap an earlier one (projector blend
+   * zones). The canvas is cleared black first; fragments outside
+   * a surface's quad are discarded.
+   */
+  presentMapped(
+    surfaces: MappedSurface[],
+    testPattern: TestPattern,
+  ) {
+    const gl = this.gl
+    const { w, h } = this.sizeCanvas()
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.viewport(0, 0, w, h)
+    gl.clearColor(0, 0, 0, 1)
+    gl.clear(gl.COLOR_BUFFER_BIT)
+    gl.useProgram(this.mapProg)
+    if (!this.mapU.u_tex) {
+      for (const name of MAP_UNIFORMS) {
+        const query = name === 'u_maskPoly' ? 'u_maskPoly[0]' : name
+        this.mapU[name] = gl.getUniformLocation(this.mapProg, query)
+      }
+    }
+    const u = this.mapU
+    gl.uniform2f(u.u_res, w, h)
+    gl.uniform1i(u.u_testPattern, TEST_PATTERN_ID[testPattern])
+    for (const s of surfaces) {
+      // Source texture: the mix, or one deck's post-processed frame.
+      const srcTex =
+        s.source === 'deckA'
+          ? this.fbTex[0][this.freshIndex(0)]
+          : s.source === 'deckB'
+            ? this.fbTex[1][this.freshIndex(1)]
+            : this.mixTex
+      if (!srcTex) continue
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, srcTex)
+      gl.uniform1i(u.u_tex, 0)
+      // Mask source texture (deck masks only; shape/luma use u_tex).
+      const maskTex =
+        s.mask.source === 'deckA'
+          ? this.fbTex[0][this.freshIndex(0)]
+          : s.mask.source === 'deckB'
+            ? this.fbTex[1][this.freshIndex(1)]
+            : srcTex
+      gl.activeTexture(gl.TEXTURE1)
+      gl.bindTexture(gl.TEXTURE_2D, maskTex)
+      gl.uniform1i(u.u_maskTex, 1)
+      const homo = homographyFromCorners(s.corners)
+      gl.uniformMatrix3fv(u.u_homo, false, new Float32Array(homo))
+      const maskSourceId =
+        s.mask.source === 'shape' ? 0 : s.mask.source === 'luma' ? 1 : 2
+      gl.uniform1i(u.u_maskSource, maskSourceId)
+      const shapeId =
+        s.mask.shape === 'rect' ? 1 : s.mask.shape === 'ellipse' ? 2 : s.mask.shape === 'polygon' ? 3 : 0
+      gl.uniform1i(u.u_maskShape, shapeId)
+      gl.uniform4f(
+        u.u_maskRect,
+        s.mask.rect.x, s.mask.rect.y, s.mask.rect.w, s.mask.rect.h,
+      )
+      gl.uniform4f(
+        u.u_maskEllipse,
+        s.mask.ellipse.cx, s.mask.ellipse.cy, s.mask.ellipse.rx, s.mask.ellipse.ry,
+      )
+      const poly = new Float32Array(16)
+      s.mask.points.slice(0, 8).forEach((p, i) => {
+        poly[i * 2] = p.x
+        poly[i * 2 + 1] = p.y
+      })
+      gl.uniform2fv(u.u_maskPoly, poly)
+      gl.uniform1i(u.u_maskPolyCount, Math.min(8, s.mask.points.length))
+      gl.uniform1f(u.u_maskFeather, s.mask.feather)
+      gl.uniform1f(u.u_maskInvert, s.mask.invert ? 1 : 0)
+      gl.uniform1f(u.u_maskThreshold, s.mask.threshold)
+      gl.uniform1f(u.u_maskSoft, Math.max(0.001, s.mask.softness))
+      gl.uniform1f(u.u_brightness, s.brightness)
+      gl.uniform1f(u.u_gamma, s.gamma)
+      gl.uniform1f(u.u_curl, s.curl)
+      gl.uniform4f(
+        u.u_blend,
+        s.blend.left, s.blend.right, s.blend.top, s.blend.bottom,
+      )
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    }
   }
 
   /** Legacy single-deck render (built-in shader) — kept for the deck
