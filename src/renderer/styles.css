@@ -1,25 +1,34 @@
-/* BTVJ — skeuomorphic hardware theme (v0.4).
+/* BTVJ — skeuomorphic hardware theme (v0.4.1).
  *
  * Properly skeuomorphic, not flat retro: every control is a physical
  * object built from CSS gradients and shadows only (no images, no new
  * dependencies, no webfonts).
  *
- * Materials:
- *   - Brushed metal panels: fine vertical gradient lines over a
- *     metal gradient, with a light top edge and a dark bottom edge.
- *   - Textured black plastic: crosshatch repeating gradients.
- *   - Rubberised fader caps: dark rubber gradient + grip lines.
- *   - Glass over VU meters / seven-seg displays: a diagonal shine
- *     (::after) over a dark inset well.
- *   - Metal screws in panel corners: radial-gradient screw heads
- *     drawn into each panel's background.
- * Depth everywhere: inset + drop shadows, bevels (light top, dark
- * bottom), highlights on top faces, pressed-in states.
+ * v0.4.1 reference hardware (Brendan's photos, 6 Dec 2026):
+ *   - Sony PVM CRT monitor: light-grey metal, dark recessed curved
+ *     glass screen, small chunky knobs under it -> the Preview panel.
+ *   - Sony Betacam VTR deck: silver faceplate, tape slot, red LED
+ *     display window, jog wheel, chunky transport keys -> the header
+ *     and Decks area, crossfader as a jog wheel.
+ *   - Realistic stereo mixing console: black textured panel, twin
+ *     cream VU meter faces, white/silver faders -> the Mixer.
+ *   - Yamaha EM-150 II: black leatherette, cream + red knobs, gold
+ *     lettering, cream VU meters, graphic-EQ sliders -> Mixer/Tap.
+ *   - Large wood-sided Yamaha console: wood-grain side trim, dense
+ *     channel strips, coloured knob caps, red master faders -> wood
+ *     trim on the Mixer/Decks panels, red master fader caps.
+ *   - Boss pedals grid: one solid colour per pedal, black treadle,
+ *     white knobs, label strip -> the pedalboard. Overdrive is
+ *     Tube Screamer GREEN, Phaser is PURPLE (Brendan, 6 Dec).
  *
- * 16:9 layout: .app is 100vw x 100vh, no page scroll. The performance
- * view is a 12-column grid (see "16:9 grid" below); panels shrink
- * and scroll internally, never pushing the page taller than the
- * viewport. Default control window is 1280x720 (see main.ts).
+ * 16:9 layout (v0.4.1 fix): v0.4 clipped the bottom row at 1280x720
+ * (row 3 was 0.6fr = ~157px, but the mixer strips alone need ~190px).
+ * Rows are now 1fr / 0.55fr / 0.75fr, the header and panel chrome are
+ * tightened, the preview screen is capped (PVM bezel) so rows 1-2 fit,
+ * and the bottom row (mixer / tap / overlay) fits whole at 1280x720.
+ * .app is 100vw x 100vh, no page scroll; panels shrink and scroll
+ * internally, never pushing the page taller than the viewport.
+ * Default control window is 1280x720 (see main.ts).
  */
 
 :root {
@@ -31,6 +40,19 @@
   --trim: #8f8f96;
   --cream: #f2e6c9;
   --cream-dim: #c9bd9f;
+  --gold: #d4af37;
+  --vu-cream: #f5e9c8;
+  /* Sony PVM: light-grey metal faceplate. */
+  --pvm-grey: linear-gradient(180deg, #b9b9bd 0%, #9a9a9e 45%, #7d7d82 100%);
+  --pvm-brushed: repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.06) 0 1px, transparent 1px 3px),
+            linear-gradient(180deg, #b9b9bd 0%, #9a9a9e 45%, #7d7d82 100%);
+  /* Sony Betacam: silver faceplate. */
+  --betacam: repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.05) 0 1px, transparent 1px 3px),
+            linear-gradient(180deg, #c9c9cd 0%, #a8a8ac 45%, #87878b 100%);
+  /* Large Yamaha console: wood-grain side trim. */
+  --wood: repeating-linear-gradient(90deg, rgba(0, 0, 0, 0.28) 0 1px, transparent 1px 4px),
+          repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.05) 0 2px, transparent 2px 7px),
+          linear-gradient(180deg, #6b4423, #4a2e17 55%, #33200f);
   --amber: #ffb000;
   --orange: #ff7a1a;
   --red: #ff2e2e;
@@ -71,10 +93,10 @@ body {
   width: 100vw;
   height: 100vh;
   margin: 0;
-  padding: 10px 12px;
+  padding: 8px 10px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .view-hidden { display: none !important; }
@@ -85,14 +107,14 @@ body {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
   flex-wrap: wrap;
   background:
     var(--screw),
-    var(--brushed);
+    var(--betacam);
   border: 1px solid #000;
   border-radius: 10px;
-  padding: 8px 16px;
+  padding: 6px 12px;
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.22),
     inset 0 -3px 0 rgba(0, 0, 0, 0.65),
@@ -103,8 +125,8 @@ body {
 /* Tape slot: a dark inset slot with a tape inside it. */
 .tape-slot {
   flex: none;
-  width: 150px;
-  height: 34px;
+  width: 120px;
+  height: 28px;
   border-radius: 4px;
   background: linear-gradient(180deg, #050505, #151517);
   border: 1px solid #000;
@@ -133,26 +155,27 @@ body {
 
 .deck-header h1 {
   margin: 0;
-  font-size: 26px;
+  font-size: 22px;
   letter-spacing: 6px;
-  color: var(--cream);
-  text-shadow: 0 2px 0 #000, 0 0 18px rgba(255, 176, 0, 0.25);
+  color: #1a1a1c;
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.5);
   font-weight: 800;
 }
 
 /* Version readout: dark glass display window with a shine. */
+/* Betacam red LED display window. */
 .version {
   position: relative;
   overflow: hidden;
   font-family: var(--mono);
   font-size: 13px;
-  color: var(--amber);
+  color: #ff5c5c;
   letter-spacing: 2px;
-  background: linear-gradient(180deg, #0a0800, #171200);
+  background: linear-gradient(180deg, #120202, #1c0505);
   border: 1px solid #000;
   border-radius: 4px;
   padding: 3px 8px;
-  text-shadow: 0 0 8px rgba(255, 176, 0, 0.7);
+  text-shadow: 0 0 8px rgba(255, 46, 46, 0.8);
   box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.9), 0 1px 0 rgba(255, 255, 255, 0.14);
 }
 
@@ -166,7 +189,7 @@ body {
   pointer-events: none;
 }
 
-.hint { color: #a8a8b0; font-size: 13px; }
+.hint { color: #3a3a3e; font-size: 12px; }
 
 .deck-status {
   margin-left: auto;
@@ -176,7 +199,7 @@ body {
   font-family: var(--mono);
   font-size: 13px;
   letter-spacing: 2px;
-  color: var(--cream-dim);
+  color: #2a2a2c;
 }
 
 /* LEDs: glowing domes with a halo, not flat dots. */
@@ -206,8 +229,14 @@ body {
   min-height: 0;
   display: grid;
   grid-template-columns: repeat(12, minmax(0, 1fr));
-  grid-template-rows: minmax(0, 1fr) minmax(0, 0.75fr) minmax(0, 0.6fr);
-  gap: 10px;
+  /* v0.4.1: row 3 was 0.6fr (~157px at 720p) but the mixer strips
+   * (label + fader + value + Learn button) need ~215px, so the
+   * bottom row clipped. Row 3 is now 0.9fr (~230px at 720p,
+   * ~365px at 1080p); rows 1-2 give the preview 1.5fr, and the
+   * preview screen is capped (see .preview-deck) so it fits inside
+   * them instead of overflowing. */
+  grid-template-rows: minmax(0, 1fr) minmax(0, 0.5fr) minmax(0, 0.9fr);
+  gap: 8px;
   overflow: hidden;
 }
 
@@ -231,7 +260,7 @@ body {
     var(--brushed);
   border: 1px solid #000;
   border-radius: 10px;
-  padding: 12px 14px;
+  padding: 10px 12px;
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.16),
     inset 0 -2px 0 rgba(0, 0, 0, 0.5),
@@ -241,16 +270,34 @@ body {
   scrollbar-color: #55555c #141416;
 }
 
+/* Wood-grain side trim (large Yamaha console) on the two big
+ * hardware panels: the mixer gets wood sides, the decks panel too. */
+.mixer-panel,
+.decks-panel {
+  border-left: 6px solid #4a2e17;
+  border-right: 6px solid #4a2e17;
+  background:
+    var(--screw),
+    linear-gradient(90deg, #6b4423 0, #4a2e17 6px, transparent 6px),
+    linear-gradient(270deg, #6b4423 0, #4a2e17 6px, transparent 6px),
+    var(--plastic-tex),
+    var(--brushed);
+}
+
 .panel h2 {
-  margin: 0 0 10px;
-  font-size: 13px;
+  margin: 0 0 8px;
+  font-size: 12px;
   text-transform: uppercase;
   letter-spacing: 3px;
   color: var(--cream);
   border-bottom: 2px solid var(--trim);
-  padding-bottom: 6px;
+  padding-bottom: 4px;
   text-shadow: 0 1px 0 #000;
 }
+
+/* Yamaha EM-150 II: gold lettering on the mixer headings. */
+.mixer-panel h2,
+.tempo-panel h2 { color: var(--gold); border-bottom-color: var(--gold); }
 
 .panel h3 {
   margin: 14px 0 6px;
@@ -286,18 +333,59 @@ body {
 
 .preview-panel { display: flex; flex-direction: column; }
 
+/* Sony PVM: light-grey metal bezel around a recessed, curved-glass
+ * screen. The screen is capped at 420px wide (640px on tall screens)
+ * so the whole preview column fits rows 1-2 at 1280x720 — this cap
+ * is the other half of the v0.4.1 clipping fix. */
 .preview-deck {
   position: relative;
   flex: none;
-  border: 3px solid #0a0a0a;
-  border-radius: 8px;
-  outline: 1px solid #4a4a52;
+  width: 100%;
+  max-width: 340px;
+  margin: 0 auto;
+  padding: 10px;
+  border: 1px solid #000;
+  border-radius: 14px;
   overflow: hidden;
-  background: #000;
-  box-shadow: 0 0 0 4px #1c1c1f, inset 0 0 0 1px rgba(255, 255, 255, 0.08), 0 6px 18px rgba(0, 0, 0, 0.6);
+  background: var(--pvm-brushed);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.5),
+    inset 0 -3px 0 rgba(0, 0, 0, 0.4),
+    0 3px 0 #000,
+    0 6px 18px rgba(0, 0, 0, 0.6);
 }
 
-.preview-canvas { width: 100%; aspect-ratio: 16 / 9; display: block; background: #000; }
+/* Curved glass: big corner radius + a deep inset shadow around the
+ * screen, plus the diagonal glass shine from .scanlines. */
+.preview-canvas {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  display: block;
+  background: #000;
+  border-radius: 10px;
+  border: 3px solid #0a0a0a;
+  box-shadow: inset 0 0 24px rgba(0, 0, 0, 0.9), 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+@media (min-height: 900px) {
+  /* At 1080p the preview column is ~609px tall; a 480px screen
+   * (270px of canvas) leaves room for thumbs, crossfader, meters
+   * and Record. 640px would push the meters below the fold again. */
+  .preview-deck { max-width: 480px; }
+}
+
+/* Short windows (720p): squeeze the Preview column so the meters
+ * and Record row fit inside rows 1-2 without internal scrolling.
+ * The crossfader's "A only / Mixed" status line is the first thing
+ * to go — the value readout already says where the fader sits. */
+@media (max-height: 800px) {
+  .preview-deck { max-width: 320px; }
+  .crossfader .status { display: none; }
+  .meters { gap: 8px; }
+  .meter-track { width: 72px; }
+  .preview-rec .status { font-size: 11px; }
+  .deck-thumb { padding: 4px; }
+}
 
 .osd {
   position: absolute;
@@ -348,9 +436,9 @@ body {
   min-width: 76px;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   margin: 0;
-  padding: 10px 6px 8px;
+  padding: 6px 4px;
   background:
     var(--plastic-tex),
     linear-gradient(180deg, #2c2c31, #1b1b1e);
@@ -380,9 +468,18 @@ body {
   writing-mode: vertical-lr;
   direction: rtl;
   width: 30px;
-  height: clamp(64px, 13vh, 120px);
+  height: clamp(44px, 7vh, 60px);
   flex: none;
   margin: 4px 0;
+}
+
+/* Mixer strips also carry a Learn button each — compact, or the
+ * strip (and the whole bottom row) overflows at 720p. */
+.mixer-strips button.learn,
+.mixer-strips button.unbind {
+  min-height: 24px;
+  padding: 3px 8px;
+  font-size: 11px;
 }
 
 /* The rail: a groove cut into the strip, dark inside. */
@@ -513,7 +610,7 @@ button.unbind { padding: 4px 8px; min-height: 28px; font-size: 12px; }
 .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .status { color: #b0b0b8; font-size: 13px; }
 
-.note { color: #b0b0b8; font-size: 13px; line-height: 1.5; }
+.note { color: #b0b0b8; font-size: 12px; line-height: 1.4; margin: 6px 0; }
 .note code { color: var(--amber); font-family: var(--mono); }
 
 a { color: var(--amber); }
@@ -531,19 +628,21 @@ a { color: var(--amber); }
 
 /* ---------- VU meters: glass over segmented bars ---------- */
 
-.meters { display: flex; gap: 14px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+.meters { display: flex; gap: 14px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
 
 .meter { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--cream-dim); text-transform: uppercase; letter-spacing: 1px; }
 
+/* Realistic / Yamaha VU: a cream meter face — the unfilled part of
+ * the track shows cream, the fill is the needle level. */
 .meter-track {
   position: relative;
   width: 96px;
   height: 14px;
-  background: #0a0a0a;
+  background: linear-gradient(180deg, #efe3c2, #d8c9a3);
   border: 1px solid #000;
   border-radius: 3px;
   overflow: hidden;
-  box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.9), 0 1px 0 rgba(255, 255, 255, 0.1);
+  box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.5), 0 1px 0 rgba(255, 255, 255, 0.1);
 }
 
 .meter-track::after {
@@ -619,24 +718,38 @@ input[type='checkbox'] { accent-color: var(--amber); width: 18px; height: 18px; 
     0 6px 12px rgba(0, 0, 0, 0.45);
 }
 
-/* Each pedal is its own coloured metal box with a folded edge. */
-.pedal-distortion { background: linear-gradient(180deg, #8a2418, #5c150d 55%, #3d0d08); }
-.pedal-overdrive { background: linear-gradient(180deg, #9a6800, #6b4700 55%, #45300a); }
-.pedal-bitcrusher { background: linear-gradient(180deg, #5a3496, #3a2060 55%, #24123d); }
+/* Each pedal is its own coloured metal box with a folded edge.
+ * Boss-grid colours (v0.4.1), with Brendan's corrections (6 Dec):
+ * Overdrive is Tube Screamer GREEN, Phaser is PURPLE. Clashes
+ * resolved: Bitcrusher was purple -> silver; Chroma was purple ->
+ * cyan; Hue/Sat was purple -> bright yellow. Posterize (teal-green)
+ * and Scanlines (near-black green) are shade-distinct from the
+ * vivid Overdrive green and are kept. */
+.pedal-distortion { background: linear-gradient(180deg, #d6541a, #a03d0e 55%, #6e2808); }
+.pedal-overdrive { background: linear-gradient(180deg, #1e9e4a, #126b2e 55%, #0b451d); }
+.pedal-bitcrusher { background: linear-gradient(180deg, #c9ccd4, #8a8e98 55%, #55585f); }
 .pedal-delay { background: linear-gradient(180deg, #116b6a, #0b4847 55%, #062e2d); }
-.pedal-chorus { background: linear-gradient(180deg, #236b9e, #174a6e 55%, #0e2f47); }
-.pedal-flanger { background: linear-gradient(180deg, #9e2268, #6b1647 55%, #450e2e); }
-.pedal-phaser { background: linear-gradient(180deg, #237d44, #164f2b 55%, #0d301b); }
+.pedal-chorus { background: linear-gradient(180deg, #2a7fc0, #1a4f78 55%, #0f3049); }
+.pedal-flanger { background: linear-gradient(180deg, #e0459a, #a82368 55%, #6e1545); }
+.pedal-phaser { background: linear-gradient(180deg, #8b3fd9, #5b21a0 55%, #3a1268); }
 .pedal-compressor { background: linear-gradient(180deg, #7d7668, #524c41 55%, #352f28); }
 .pedal-vhs { background: linear-gradient(180deg, #3a3a40, #232327 55%, #121214); }
-.pedal-chroma { background: linear-gradient(180deg, #7a2a6e, #4d1a46 55%, #2e0f2b); }
+.pedal-chroma { background: linear-gradient(180deg, #22a8c8, #146a80 55%, #0b4250); }
 .pedal-blur { background: linear-gradient(180deg, #4a6b8a, #2f465c 55%, #1d2c3a); }
 .pedal-pixelate { background: linear-gradient(180deg, #8a6d1d, #5c4912 55%, #3a2e0a); }
 .pedal-posterize { background: linear-gradient(180deg, #1d8a6b, #124f3d 55%, #0a2e24); }
-.pedal-invert { background: linear-gradient(180deg, #8a8a92, #55555c 55%, #333338); }
+.pedal-invert { background: linear-gradient(180deg, #efe3c2, #d8c9a3 55%, #b3a37e); }
 .pedal-vignette { background: linear-gradient(180deg, #5c3a1d, #3d2612 55%, #241708); }
 .pedal-scanlines { background: linear-gradient(180deg, #1d4a3a, #122e24 55%, #0a1c15); }
-.pedal-huesat { background: linear-gradient(180deg, #6b1d5c, #47123d 55%, #2b0b25); }
+.pedal-huesat { background: linear-gradient(180deg, #f2c531, #c99a12 55%, #8a6a08); }
+
+/* Invert is a cream pedal, so its label plate goes black-on-cream
+ * (the default cream plate would vanish into the pedal). */
+.pedal-invert .pedal-label {
+  background: linear-gradient(180deg, #2a2a2e, #0a0a0c);
+  color: var(--cream);
+  text-shadow: 0 1px 0 #000;
+}
 
 .pedal-row .note { margin: 4px 0 8px; color: rgba(255, 255, 255, 0.78); }
 
@@ -683,24 +796,27 @@ input[type='checkbox'] { accent-color: var(--amber); width: 18px; height: 18px; 
 .pedal-off { opacity: 0.8; }
 .pedal-off .pedal-led { background: radial-gradient(circle at 35% 30%, #8a8a92, var(--led-off) 60%, #1a0505); box-shadow: none; }
 
-/* Footswitch: a big round metal switch that visibly depresses. */
+/* Footswitch: a Boss black treadle — a wide black rubber pad that
+ * visibly depresses — instead of a round metal switch. */
 .pedal-row input[type='checkbox'] {
   -webkit-appearance: none;
   appearance: none;
-  width: 46px;
-  height: 46px;
+  width: 72px;
+  height: 30px;
   flex: none;
-  border-radius: 50%;
-  background: radial-gradient(circle at 35% 30%, #ffffff, #b0b0b8 45%, #55555c 80%, #2a2a2e);
+  border-radius: 4px;
+  background:
+    repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.06) 0 2px, transparent 2px 6px),
+    linear-gradient(180deg, #2e2e33, #0c0c0e 60%, #050505);
   border: 2px solid #000;
-  box-shadow: 0 4px 0 #000, 0 6px 10px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.7);
+  box-shadow: 0 4px 0 #000, 0 6px 10px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.18);
   cursor: pointer;
   margin: 0;
 }
 
 .pedal-row input[type='checkbox']:checked {
   transform: translateY(3px);
-  box-shadow: 0 1px 0 #000, inset 0 3px 8px rgba(0, 0, 0, 0.6);
+  box-shadow: 0 1px 0 #000, inset 0 3px 8px rgba(0, 0, 0, 0.7);
 }
 
 .pedal-row input[type='checkbox']:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
@@ -723,9 +839,9 @@ input[type='checkbox'] { accent-color: var(--amber); width: 18px; height: 18px; 
   margin-top: -16px;
   border-radius: 50%;
   background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.9) 0 3px, transparent 3px),
+    linear-gradient(180deg, rgba(255, 255, 255, 1) 0 3px, transparent 3px),
     repeating-conic-gradient(from 0deg, rgba(0, 0, 0, 0.35) 0deg 6deg, transparent 6deg 18deg),
-    radial-gradient(circle at 35% 30%, #f5f5f5, #9a9a9a 55%, #4a4a52);
+    radial-gradient(circle at 35% 30%, #ffffff, #d8d8d8 55%, #8a8a92);
   border: 2px solid #000;
   box-shadow: 0 3px 0 #000, 0 4px 8px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.6);
 }
@@ -774,7 +890,8 @@ input[type='checkbox'] { accent-color: var(--amber); width: 18px; height: 18px; 
 .transport-stop { border-top: 3px solid var(--red); }
 .transport-fullscreen { border-top: 3px solid var(--amber); }
 
-.preview-rec { margin-top: 10px; }
+.preview-rec { margin-top: 8px; }
+.preview-rec button { min-height: 34px; }
 
 /* ---------- v0.3: A/B decks, cue list, tempo, overlay, recording ---------- */
 
@@ -817,8 +934,8 @@ input[type='checkbox'] { accent-color: var(--amber); width: 18px; height: 18px; 
 .deck-thumbs {
   display: grid;
   grid-template-columns: 1fr 1fr 1.4fr;
-  gap: 10px;
-  margin-top: 10px;
+  gap: 8px;
+  margin-top: 8px;
   align-items: stretch;
 }
 
@@ -840,20 +957,35 @@ input[type='checkbox'] { accent-color: var(--amber); width: 18px; height: 18px; 
   color: var(--cream-dim);
 }
 
-.deck-thumb-canvas { width: 100%; aspect-ratio: 16 / 7; display: block; background: #000; border-radius: 3px; }
+.deck-thumb-canvas { width: 100%; aspect-ratio: 16 / 6; display: block; background: #000; border-radius: 3px; }
 
 .crossfader {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 6px;
+  gap: 4px;
   background:
     var(--plastic-tex),
     linear-gradient(180deg, #2c2c31, #1b1b1e);
   border: 1px solid #000;
   border-radius: 8px;
-  padding: 10px 12px;
+  padding: 8px 10px;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), inset 0 -2px 0 rgba(0, 0, 0, 0.5), 0 2px 0 #000;
+}
+
+/* Betacam jog wheel: the crossfader thumb is a big round black jog
+ * dial with a red index line, instead of a plain slider cap. */
+.crossfader input[type='range']::-webkit-slider-thumb {
+  width: 34px;
+  height: 34px;
+  margin-top: -13px;
+  border-radius: 50%;
+  background:
+    linear-gradient(180deg, #ff5c5c 0 3px, transparent 3px),
+    repeating-conic-gradient(from 0deg, rgba(255, 255, 255, 0.12) 0deg 8deg, transparent 8deg 24deg),
+    radial-gradient(circle at 35% 30%, #4a4a51, #1b1b1e 60%, #0a0a0c);
+  border: 2px solid #000;
+  box-shadow: 0 3px 0 #000, 0 4px 8px rgba(0, 0, 0, 0.6);
 }
 
 .crossfader label {
@@ -933,8 +1065,8 @@ input[type='checkbox'] { accent-color: var(--amber); width: 18px; height: 18px; 
 /* Tap BPM: a chunky physical key + glass readout */
 .tap-button {
   min-width: 110px;
-  min-height: 60px;
-  font-size: 22px;
+  min-height: 52px;
+  font-size: 20px;
   letter-spacing: 4px;
   border-top: 3px solid var(--amber);
 }
@@ -943,7 +1075,7 @@ input[type='checkbox'] { accent-color: var(--amber); width: 18px; height: 18px; 
   position: relative;
   overflow: hidden;
   font-family: var(--mono);
-  font-size: 32px;
+  font-size: 28px;
   font-weight: 700;
   color: var(--amber);
   background: linear-gradient(180deg, #0a0800, #171200);

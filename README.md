@@ -4,6 +4,11 @@ Cross-platform VJ software. Control UI on the main display, fullscreen
 visuals on a second monitor, sound-reactive, MIDI-mappable, with
 Syphon/Spout and NDI outputs.
 
+v0.4.1 — fixes the 16:9 fit at 1280×720 (the bottom row clipped in
+v0.4) and restyles the hardware look to Brendan's reference photos:
+Sony PVM CRT, Sony Betacam VTR, Realistic + Yamaha EM-150 II mixers,
+a wood-sided Yamaha console, and a Boss pedal grid. Overdrive is
+Tube Screamer green, Phaser is purple.
 v0.4 — a Settings screen for configure-once things, a control UI
 laid out to fit a 16:9 screen, properly skeuomorphic hardware
 styling, and nine video FX pedals in the same pedalboard chain.
@@ -416,7 +421,10 @@ cleared from the Learn buttons on the performance screen.
 The control window defaults to 1280×720 and the whole performance
 view fits a 16:9 window without page scrolling, at 1920×1080 and at
 1280×720. `.app` is `100vw × 100vh`; the performance view is a
-12-column grid:
+12-column grid with rows `1fr / 0.5fr / 0.9fr` (v0.4.1 — row 3 was
+0.6fr in v0.4 and the mixer strips clipped off the bottom at
+1280×720; the preview screen is capped at 320px wide at 720p /
+480px at 1080p so rows 1–2 fit):
 
 ```
 header (fixed height)
@@ -444,6 +452,51 @@ three equal rows, each panel scrolling internally.
 - Camera device changes need a camera-deck restart to take effect.
 - The chain is still max 8 pedals per deck (post-shader uniform
   slots), now 17 types to choose from.
+
+## v0.4.1 — 16:9 clipping fix + reference-hardware restyle
+
+### The clipping fix
+
+v0.4's bottom row (Parameters mixer / Tap BPM / Text Overlay)
+clipped off the bottom of a 1280×720 window — verified by a
+headless Electron screenshot. The grid rows were `1fr / 0.75fr /
+0.6fr`, giving row 3 ~157px, but a mixer strip (label + fader +
+value + Learn button) needs ~215px. v0.4.1 uses `1fr / 0.5fr /
+0.9fr` (~230px for row 3 at 720p, ~365px at 1080p), tightens the
+header, panel padding, fader heights and Learn buttons, and caps
+the preview screen (320px wide at 720p, 480px at 1080p) so rows
+1–2 fit. Verified with the same headless Electron screenshot at
+1280×720: the whole bottom row is visible, including every mixer
+Learn button. The 1920×1080 fit is by the same grid arithmetic —
+no second screenshot tool exists for that size.
+
+One trade-off at 720p: the Preview column holds the screen, deck
+thumbs, crossfader, VU meters and Record — too much for rows 1–2
+even with the cap — so the VU meters + Record row sit one short
+internal scroll below the fold inside the Preview panel (the panel
+scrolls; the window does not). At 1080p they fit. The Decks and
+Scenes panels also scroll internally at 720p, as in v0.4.
+
+### Reference hardware (Brendan's photos, 6 Dec 2026)
+
+No image assets — the look is still pure CSS gradients/shadows:
+
+| Photo | Where it lands in BTVJ |
+|---|---|
+| Sony PVM CRT monitor | Preview panel: light-grey metal bezel, recessed curved-glass screen, small knobs underneath |
+| Sony Betacam VTR deck | Header: silver faceplate, tape slot, red LED version display; crossfader thumb is a round black jog dial with a red index line |
+| Realistic stereo mixing console | Mixer: black textured panel, cream VU meter faces, white/silver fader caps |
+| Yamaha EM-150 II | Mixer/Tap: black leatherette, gold headings, cream + red knobs, graphic-EQ style sliders |
+| Large wood-sided Yamaha console | Wood-grain side trim on the Mixer and Decks panels, coloured knob caps, red master fader caps |
+| Boss pedals grid | Pedalboard: one solid colour per pedal, black treadle footswitch, white knobs, label strip |
+
+Pedal colours: Overdrive is Tube Screamer **green**, Phaser is
+**purple** (Brendan, 6 Dec). To keep every pedal distinct, the
+clashes were reassigned: Bitcrusher (was purple) is now silver,
+Chromatic Aberration (was purple) is now cyan, Hue/Saturation
+(was purple) is now bright yellow. Posterize (teal-green) and
+Scanlines (near-black green) are shade-distinct from the vivid
+Overdrive green and are unchanged.
 
 ## What works / what is stubbed
 
