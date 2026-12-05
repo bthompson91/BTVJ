@@ -14,6 +14,20 @@ export type VisualState = {
   params: Params
   audio: AudioLevels
   time: number // seconds, monotonic
+  /** 'builtin' or an installed shader's file-stem id. */
+  shaderId: string
+  /** ISF input values for the active shader (empty for built-in). */
+  isfValues?: Record<string, import('./isf').IsfValue>
+  /**
+   * Full .fs source + parsed inputs, sent only when the active shader
+   * changes (the output window caches it by shaderId). Lets the output
+   * window compile the same shader without reading userData itself,
+   * so installed shaders also work in a plain browser preview.
+   */
+  shaderSource?: string
+  shaderInputs?: import('./isf').IsfInput[]
+  /** Pedalboard chain, in order — applied as a post pass in both windows. */
+  pedals?: import('./pedals').PedalInstance[]
 }
 
 export const DEFAULT_PARAMS: Params = {

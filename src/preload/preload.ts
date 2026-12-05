@@ -1,5 +1,18 @@
 import { contextBridge, ipcRenderer } from 'electron'
+import type { IsfInput } from '../renderer/isf'
 import type { VisualState } from '../renderer/types'
+
+export type InstalledShaderMeta = {
+  file: string
+  id: string
+  name: string
+  description: string
+  credit: string
+  categories: string[]
+  inputs: IsfInput[]
+  skipped: string[]
+  error?: string
+}
 
 export type DisplayInfo = {
   id: number
@@ -61,6 +74,22 @@ const api = {
       enabled: boolean
       stub: boolean
     }>,
+
+  // Installed shaders (userData/shaders, never the repo)
+  shadersList: () =>
+    ipcRenderer.invoke('btvj:shaders-list') as Promise<InstalledShaderMeta[]>,
+  shadersDir: () =>
+    ipcRenderer.invoke('btvj:shaders-dir') as Promise<string>,
+  shadersLoad: (file: string) =>
+    ipcRenderer.invoke('btvj:shaders-load', file) as Promise<{
+      file: string
+      source: string
+      meta: InstalledShaderMeta
+    }>,
+  shadersInstall: (url: string, fileHint?: string) =>
+    ipcRenderer.invoke('btvj:shaders-install', url, fileHint) as Promise<InstalledShaderMeta>,
+  shadersUninstall: (file: string) =>
+    ipcRenderer.invoke('btvj:shaders-uninstall', file) as Promise<{ removed: string }>,
 }
 
 export type BtvjApi = typeof api

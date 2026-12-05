@@ -1,6 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { ParamKey } from './types'
-
 export type MidiMessage = {
   input: string
   channel: number
@@ -11,14 +9,14 @@ export type MidiMessage = {
 
 const STORAGE_KEY = 'btvj.midiMap'
 
-function loadMap(): Record<number, ParamKey> {
+function loadMap(): Record<number, string> {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (!raw) return {}
     const parsed = JSON.parse(raw) as Record<string, string>
-    const out: Record<number, ParamKey> = {}
+    const out: Record<number, string> = {}
     for (const [cc, key] of Object.entries(parsed)) {
-      out[Number(cc)] = key as ParamKey
+      out[Number(cc)] = key
     }
     return out
   } catch {
@@ -29,21 +27,23 @@ function loadMap(): Record<number, ParamKey> {
 /**
  * Web MIDI: list inputs, select one, MIDI Learn.
  * Click a parameter's Learn button, then move a knob/fader — the CC
- * that arrives gets bound to that parameter and saved to localStorage.
- * After that, moving the knob live-adjusts the parameter (0..127 maps
- * onto the parameter's min..max range, via the onCc callback).
+ * that arrives gets bound to that target and saved to localStorage.
+ * A target is either a built-in parameter key (e.g. "speed") or an
+ * ISF input key "isf:<shaderId>:<inputName>". After that, moving the
+ * knob live-adjusts the target (0..127 maps onto the target's
+ * min..max range, via the onCc callback).
  */
-export function useMidi(onCc: (param: ParamKey, normalised: number) => void) {
+export function useMidi(onCc: (target: string, normalised: number) => void) {
   const [supported, setSupported] = useState(true)
   const [inputs, setInputs] = useState<{ id: string; name: string }[]>([])
   const [selectedId, setSelectedId] = useState<string>('')
   const [lastMessage, setLastMessage] = useState<MidiMessage | null>(null)
-  const [learnTarget, setLearnTarget] = useState<ParamKey | null>(null)
-  const [mappings, setMappings] = useState<Record<number, ParamKey>>(loadMap)
+  const [learnTarget, setLearnTarget] = useState<string | null>(null)
+  const [mappings, setMappings] = useState<Record<number, string>>(loadMap)
 
   const onCcRef = useRef(onCc)
   onCcRef.current = onCc
-  const learnTargetRef = useRef<ParamKey | null>(null)
+  const learnTargetRef = useRef<string | null>(null)
   learnTargetRef.current = learnTarget
   const mappingsRef = useRef(mappings)
   mappingsRef.current = mappings

@@ -1,6 +1,72 @@
+import fs from 'node:fs'
 import path from 'node:path'
 import { app, BrowserWindow, ipcMain, screen } from 'electron'
 import { ndiBridgeStatus, startNdiBridge, stopNdiBridge } from './ndiBridge'
+import { parseIsf, type IsfInput } from '../renderer/isf'
+
+export type InstalledShaderMeta = {
+  file: string
+  id: string
+  name: string
+  description: string
+  credit: string
+  categories: string[]
+  inputs: IsfInput[]
+  skipped: string[]
+  error?: string
+}
+
+/** Installed shaders live ONLY in the Electron userData folder —
+ *  never in the repo. e.g. ~/Library/Application Support/BTVJ/shaders
+ *  on macOS, %APPDATA%/BTVJ/shaders on Windows. */
+export function shadersDir(): string {
+  return path.join(app.getPath('userData'), 'shaders')
+}
+
+function ensureShadersDir() {
+  fs.mkdirSync(shadersDir(), { recursive: true })
+}
+
+/** Plain filename only — no paths, no traversal. Returns null if bad. */
+export function sanitiseShaderFile(name: string): string | null {
+  const base = path.basename(name.trim())
+  if (!base || base.length > 128) return null
+  if (!/^[A-Za-z0-9._-]+\.fs$/i.test(base)) return null
+  if (base.includes('..')) return null
+  return base
+}
+
+function metaFor(file: string, source: string): InstalledShaderMeta {
+  const parsed = parseIsf(source, file)
+  if (!parsed.ok) {
+    return {
+      file, id: file.replace(/\.fs$/i, ''), name: file.replace(/\.fs$/i, ''),
+      description: '', credit: '', categories: [], inputs: [], skipped: [],
+      error: parsed.error,
+    }
+  }
+  const s = parsed.shader
+  return {
+    file, id: s.id, name: s.name, description: s.description, credit: s.credit,
+    categories: s.categories, inputs: s.inputs, skipped: s.skipped,
+  }
+}
+
+function listInstalledShaders(): InstalledShaderMeta[] {
+  ensureShadersDir()
+  const files = fs.readdirSync(shadersDir()).filter((f) => /\.fs$/i.test(f)).sort()
+  return files.map((file) => {
+    try {
+      return metaFor(file, fs.readFileSync(path.join(shadersDir(), file), 'utf8'))
+    } catch (err) {
+      return {
+        file, id: file.replace(/\.fs$/i, ''), name: file.replace(/\.fs$/i, ''),
+        description: '', credit: '', categories: [], inputs: [], skipped: [],
+        error: err instanceof Error ? err.message : 'could not read file',
+      }
+    }
+  })
+}
 
 let controlWindow: BrowserWindow | null = null
 let outputWindow: BrowserWindow | null = null
@@ -136,6 +202,54 @@ app.whenReady().then(() => {
   )
   ipcMain.handle('btvj:ndi-stop', () => stopNdiBridge())
   ipcMain.handle('btvj:ndi-status', () => ndiBridgeStatus())
+
+  // --- Installed shaders (Ghost Arcade installs, userData only) ---
+  ipcMain.handle('btvj:shaders-list', () => listInstalledShaders())
+  ipcMain.handle('btvj:shaders-dir', () => shadersDir())
+  ipcMain.handle('btvj:shaders-load', (_e, file: string) => {
+    const safe = sanitiseShaderFile(file)
+    if (!safe) throw new Error(`Bad shader filename: ${file}`)
+    const source = fs.readFileSync(path.join(shadersDir(), safe), 'utf8')
+    return { file: safe, source, meta: metaFor(safe, source) }
+  })
+  ipcMain.handle('btvj:shaders-uninstall', (_e, file: string) => {
+    const safe = sanitiseShaderFile(file)
+    if (!safe) throw new Error(`Bad shader filename: ${file}`)
+    fs.unlinkSync(path.join(shadersDir(), safe))
+    return { removed: safe }
+  })
+  ipcMain.handle('btvj:shaders-install', async (_e, url: string, fileHint?: string) => {
+    // Download a .fs from a URL (the Ghost Arcade catalog), validate
+    // the ISF header, and write it to userData/shaders. Nothing is
+    // ever written into the repo.
+    let parsedUrl: URL
+    try {
+      parsedUrl = new URL(url)
+    } catch {
+      throw new Error(`Not a valid URL: ${url}`)
+    }
+    if (parsedUrl.protocol !== 'https:') throw new Error('Only https: shader URLs are allowed.')
+    const hint = fileHint ? sanitiseShaderFile(fileHint) : null
+    const fromUrl = sanitiseShaderFile(path.basename(parsedUrl.pathname))
+    const file = hint ?? fromUrl
+    if (!file) throw new Error('Could not work out a safe .fs filename for that URL.')
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), 20000)
+    let source: string
+    try {
+      const res = await fetch(url, { signal: ctrl.signal })
+      if (!res.ok) throw new Error(`Download returned HTTP ${res.status}.`)
+      source = await res.text()
+    } finally {
+      clearTimeout(timer)
+    }
+    if (source.length > 2_000_000) throw new Error('Shader file is too large (> 2 MB).')
+    const parsed = parseIsf(source, file)
+    if (!parsed.ok) throw new Error(`Not a usable ISF shader: ${parsed.error}`)
+    ensureShadersDir()
+    fs.writeFileSync(path.join(shadersDir(), file), source, 'utf8')
+    return metaFor(file, source)
+  })
 
   // --- Syphon/Spout (stub) ---
   // Real output will come via @napolab/texture-bridge, which needs

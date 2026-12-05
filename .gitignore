@@ -5,3 +5,6 @@ target/
 crates/ndi-bridge/target/
 *.log
 .DS_Store
+# Never bundle shaders in the repo: Ghost Arcade shaders are
+# downloaded by the user into the app's userData/shaders folder.
+*.fs
