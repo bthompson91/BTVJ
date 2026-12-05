@@ -4,6 +4,10 @@ Cross-platform VJ software. Control UI on the main display, fullscreen
 visuals on a second monitor, sound-reactive, MIDI-mappable, with
 Syphon/Spout and NDI outputs.
 
+v0.4.2 — retargets the control UI to 1920×1080 as the primary size:
+bigger preview, larger hit targets and type, and everything visible
+at 1080p with no internal scrolling. 1280×720 still fits (bottom row
+whole, internal panel scroll as in v0.4.1).
 v0.4.1 — fixes the 16:9 fit at 1280×720 (the bottom row clipped in
 v0.4) and restyles the hardware look to Brendan's reference photos:
 Sony PVM CRT, Sony Betacam VTR, Realistic + Yamaha EM-150 II mixers,
@@ -418,13 +422,14 @@ cleared from the Learn buttons on the performance screen.
 
 ### 16:9 layout
 
-The control window defaults to 1280×720 and the whole performance
+The control window defaults to 1920×1080 (clamped to the display —
+a 1280×720 screen gets a 1280×720 window) and the whole performance
 view fits a 16:9 window without page scrolling, at 1920×1080 and at
 1280×720. `.app` is `100vw × 100vh`; the performance view is a
-12-column grid with rows `1fr / 0.5fr / 0.9fr` (v0.4.1 — row 3 was
-0.6fr in v0.4 and the mixer strips clipped off the bottom at
-1280×720; the preview screen is capped at 320px wide at 720p /
-480px at 1080p so rows 1–2 fit):
+12-column grid with rows `1fr / 0.5fr / 0.9fr` at 720p, and
+`1fr / 0.42fr / 0.72fr` at 1080p (v0.4.2 — the preview is 640px
+wide at 1080p, 320px at 720p, and the meters + Record sit in one
+foot row at 1080p so nothing scrolls internally there):
 
 ```
 header (fixed height)
@@ -452,6 +457,42 @@ three equal rows, each panel scrolling internally.
 - Camera device changes need a camera-deck restart to take effect.
 - The chain is still max 8 pedals per deck (post-shader uniform
   slots), now 17 types to choose from.
+
+## v0.4.2 — 1920×1080 as the primary size
+
+v0.4.1 proved the fit at 1280×720 but only by shrinking the preview
+(320px at 720p, 480px at 1080p) and letting the VU meters + Record
+scroll below the fold. v0.4.2 stops compromising the 1080p layout
+for the 720p one:
+
+- The control window now defaults to 1920×1080, clamped to the
+  display size on launch (`main.ts`: `min(1920, workArea.width)` ×
+  `min(1080, workArea.height)`), so a 1280×720 screen gets a
+  1280×720 window instead of a 1920×1080 window overflowing it.
+- At 1080p (`min-height: 900px` in `styles.css`) the grid rows are
+  `1fr / 0.42fr / 0.72fr` (~455 / ~191 / ~330px), the header, panels,
+  buttons (44px), selects and type are all scaled up, and the
+  preview deck is 640px wide (360px canvas) — using the full preview
+  column instead of the v0.4.1 cap.
+- The VU meters + Record now sit side by side in one foot row
+  (`.preview-foot`, `display: contents` at 720p so they stack as
+  before), and the crossfader's "A only / Mixed" status line is
+  hidden at 1080p (the value readout says it), so the whole Preview
+  panel fits rows 1–2 with no internal scrolling. Mixer faders grow
+  to `clamp(90px, 12vh, 130px)` to fill row 3.
+- No restyle: the v0.4.1 skeuomorphic look (PVM bezel, Betacam
+  header, cream VU meters, wood trim, Boss pedals; TS9 green
+  Overdrive, purple Phaser) is unchanged.
+
+Verified with real headless Electron screenshots, read back: a new
+`btvj-shot-1080.sh` (Xvfb at 1920×1080) shows the full layout at
+1080p — big preview, VU meters + Record Mix in frame, Decks with
+pedalboard + deck level, Scenes with autopilot, all five mixer
+strips, TAP + BPM, overlay controls — no internal scrolling
+anywhere. The 1280×720 script was re-run too: the window now clamps
+to the display, and the bottom row is still fully visible as in
+v0.4.1. That supersedes the v0.4.1 note below that "no second
+screenshot tool exists for that size" — the 1080p tool exists now.
 
 ## v0.4.1 — 16:9 clipping fix + reference-hardware restyle
 

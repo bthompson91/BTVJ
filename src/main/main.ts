@@ -91,10 +91,16 @@ export function pickOutputDisplay(): Electron.Display {
 }
 
 function createControlWindow() {
+  // v0.4.2: 1920×1080 is now the primary target — the control UI is
+  // laid out for full HD. Clamp to the display so a 1280×720 screen
+  // gets a 1280×720 window (whose max-height:800 CSS still fits)
+  // instead of a 1920×1080 window overflowing the screen.
+  const area = screen.getPrimaryDisplay().workAreaSize
+  const width = Math.min(1920, area.width)
+  const height = Math.min(1080, area.height)
   controlWindow = new BrowserWindow({
-    // v0.4: 16:9 by default — the control UI is laid out for 1280×720.
-    width: 1280,
-    height: 720,
+    width,
+    height,
     title: 'BTVJ — Control',
     webPreferences: {
       preload: path.join(__dirname, '..', 'preload', 'preload.js'),

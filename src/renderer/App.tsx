@@ -1063,7 +1063,7 @@ function ControlView() {
     <div className="app">
       <header className="deck-header">
         <div className="tape-slot" aria-hidden><span className="tape-label">BTVJ • VHS</span></div>
-        <h1>BTVJ <span className="version">v0.4.1</span></h1>
+        <h1>BTVJ <span className="version">v0.4.2</span></h1>
         <span className="hint">
           {hasBridge ? 'Electron' : 'Browser preview — output window, MIDI + mic still work, NDI needs the app'}
         </span>
@@ -1125,6 +1125,7 @@ function ControlView() {
               </span>
             </div>
           </div>
+          <div className="preview-foot">
           <div className="meters">
             <Meter label="Bass" value={meter.bass} />
             <Meter label="Mid" value={meter.mid} />
@@ -1156,6 +1157,7 @@ function ControlView() {
               )}
               {!recorder.recording && (recorder.status || 'Records the mix preview as WebM — format in Settings.')}
             </span>
+          </div>
           </div>
         </section>
 
