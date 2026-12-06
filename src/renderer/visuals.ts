@@ -367,13 +367,13 @@ void main() {
     float v = 0.5 + 0.5 * sin((uv.y * n + t * 0.8) * 6.2831);
     col = hsv2rgb(vec3(hue, 0.8, v * (0.4 + u_bass * 0.6)));
   } else if (u_mode == 1) {
-    // Line Scape: animated noise lines.
+    // Line Landscape: animated noise lines.
     float lines = 24.0 * u_density;
     float y = uv.y + (noise(vec2(uv.x * 4.0, t * 0.3)) - 0.5) * 0.35;
     float v = smoothstep(0.02, 0.0, abs(fract(y * lines) - 0.5) - 0.42);
     col = hsv2rgb(vec3(fract(hue + uv.x * 0.3), 0.85, v * (0.5 + u_beat * 0.5)));
   } else if (u_mode == 2) {
-    // MetaBalls: 4 blobs.
+    // Blobs: 4 blobs.
     float f = 0.0;
     for (int i = 0; i < 4; i++) {
       float fi = float(i);
@@ -691,7 +691,7 @@ void main() {
   if (u_rotation == 90) uv = vec2(1.0 - uv.y, uv.x);
   else if (u_rotation == 270) uv = vec2(uv.y, 1.0 - uv.x);
   uv = u_inputRect.xy + uv * u_inputRect.zw;
-  // CRT curl: barrel distortion on the source UV (PVM-style).
+  // CRT curl: barrel distortion on the source UV (curved-CRT style).
   if (u_curl > 0.001) {
     vec2 cc = uv - 0.5;
     uv = uv + cc * dot(cc, cc) * u_curl * 0.35;
@@ -1309,7 +1309,7 @@ export class VisualRenderer {
    *  Call after renderCompositeToTexture and before presentFit /
    *  presentMapped, every frame. Empty chain = a no-op (the raw
    *  mix is presented). The feedback input is the previous
-   *  mastered frame, so feedback pedals (VHS etc.) work at master
+   *  mastered frame, so feedback pedals work at master
    *  scope too. */
   applyMasterPedals(pedals: PedalInstance[], audio: AudioLevels, time: number) {
     const { w, h } = this.sizeCanvas()
@@ -1377,7 +1377,7 @@ export class VisualRenderer {
     const gl = this.gl
     const { w, h } = this.sizeCanvas()
     // Per-layer render-res reduction: this layer renders small and
-    // is composited up to canvas size (Resolume's layer W/H trick).
+    // is composited up to canvas size (render small, composite big).
     const scale = input.renderScale && input.renderScale > 0 && input.renderScale <= 1 ? input.renderScale : 1
     const sw = Math.max(2, Math.round(w * scale))
     const sh = Math.max(2, Math.round(h * scale))

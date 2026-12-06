@@ -1228,7 +1228,7 @@ function ControlView() {
       const aud: AudioLevels =
         t.source === 'tap' ? { ...compressed, beat: t.tapBeat(now) } : compressed
       const secondsPerBeat = t.bpm ? 60 / t.bpm : null
-      // v0.6 Phase 2 — clip transport: in/out, play modes, BeatLoopr.
+      // v0.6 Phase 2 — clip transport: in/out, play modes, Beat Loop.
       decksRef.current.forEach((deck, i) => {
         if (deck.kind !== 'clip') return
         const done = video.tickTransport(i, deck, secondsPerBeat, dt)
@@ -1969,7 +1969,7 @@ function ControlView() {
     <div className="app">
       <header className="deck-header">
         <div className="tape-slot" aria-hidden><span className="tape-label">BTVJ • VHS</span></div>
-        <h1>BTVJ <span className="version">v0.6.0</span></h1>
+        <h1>BTVJ <span className="version">v0.6.1</span></h1>
         <span className="hint">
           {hasBridge ? 'Electron' : 'Browser preview — output window, MIDI + mic still work, NDI needs the app'}
         </span>
@@ -2769,7 +2769,7 @@ function ControlView() {
             <span className="status">Sets every layer&apos;s render res now; per-layer override lives on each Layer card.</span>
           </div>
           <p className="note">
-            BTVJ cannot create a display mode — like Resolume, the physical
+            BTVJ cannot create a display mode — the physical
             raster is whatever the OS/GPU reports. A true 1366×336 display
             needs a custom resolution in the GPU control panel, or the LED
             processor&apos;s crop (use the 1:1 top-left crop fit mode). The
@@ -3223,8 +3223,8 @@ function ControlView() {
               </div>
               <h3>Input rect — {selectedSurface.name}</h3>
               <p className="note">
-                Which part of the canvas this surface samples (Resolume&apos;s
-                Input Selection). The corners stay as the output placement.
+                Which part of the canvas this surface samples (input
+                selection). The corners stay as the output placement.
                 0..1 in canvas UV — e.g. x 0.5, w 0.5 takes the right half.
               </p>
               <div className="param-row">
@@ -3288,7 +3288,7 @@ function ControlView() {
                   onChange={(e) => updateSelectedSurface({ curl: Number(e.target.value) })}
                 />
                 <span className="value">{selectedSurface.curl.toFixed(2)}</span>
-                <span className="status">Barrel distortion, PVM-style — same curve as the Scanlines pedal.</span>
+                <span className="status">Barrel distortion, curved-CRT style — same curve as the Scanlines pedal.</span>
               </div>
               <div className="param-row">
                 <label>Edge blend L</label>
@@ -5192,7 +5192,7 @@ function DeckCard({
               </select>
             </label>
             <label className="status" title="Re-loop a slice of the clip, live, on the tap-BPM grid">
-              BeatLoopr{' '}
+              Beat Loop{' '}
               <select
                 value={deck.beatLoop}
                 onChange={(e) => onBeatLoop(Number(e.target.value) as 0 | 1 | 2 | 4)}

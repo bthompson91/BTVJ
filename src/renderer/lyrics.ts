@@ -1,5 +1,5 @@
-// Lyric player — BTVJ v0.6 Phase 2 (report gap 11, Arkaos
-// MediaMaster Lyric Player). A teleprompter tape: load a .txt or
+// Lyric player — BTVJ v0.6 Phase 2 (report gap 11).
+// A teleprompter tape: load a .txt or
 // .srt file, step lines with Next / Previous / Reset, and re-read
 // the file when it is edited. The current line is shown as the
 // text overlay (the teleprompter tape), so it reaches the output

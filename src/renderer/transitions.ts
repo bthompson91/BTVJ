@@ -1,6 +1,6 @@
 // Transitions as objects — BTVJ v0.6 Phase 1 (report gap 4).
 //
-// Arkaos model: each transition has 2-4 params + a fade time, and is
+// Parameterised transitions: each has 2-4 params + a fade time, and is
 // MIDI-triggerable. A transition runs when a layer's source changes
 // or a scene fires: progress 0..1 is driven in the tick, and the
 // composite pass applies the transition to that layer's picture

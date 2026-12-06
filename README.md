@@ -16,9 +16,9 @@ at 1080p with no internal scrolling. 1280×720 still fits (bottom row
 whole, internal panel scroll as in v0.4.1).
 v0.4.1 — fixes the 16:9 fit at 1280×720 (the bottom row clipped in
 v0.4) and restyles the hardware look to Brendan's reference photos:
-Sony PVM CRT, Sony Betacam VTR, Realistic + Yamaha EM-150 II mixers,
-a wood-sided Yamaha console, and a Boss pedal grid. Overdrive is
-Tube Screamer green, Phaser is purple.
+a CRT monitor, a VTR deck, vintage mixing consoles,
+a wood-sided console, and a stompbox pedal grid. Overdrive is
+green, Phaser is purple.
 v0.4 — a Settings screen for configure-once things, a control UI
 laid out to fit a 16:9 screen, properly skeuomorphic hardware
 styling, and nine video FX pedals in the same pedalboard chain.
@@ -352,7 +352,7 @@ When on, BTVJ advances to the next scene automatically every N bars
 Tap the **TAP** button on the beat — the BPM is the median of the
 last few tap intervals. While the tap clock is on, the shader's beat
 pulse follows your taps instead of the mic beat detection. **Back
-to audio** returns to mic beat detection. No Ableton Link (not
+to audio** returns to mic beat detection. No DJ-link sync (not
 approved for v0.3).
 
 ### Text overlays
@@ -393,7 +393,7 @@ Limits, stated honestly:
   towards the control clock when it has drifted more than ~0.5 s.
   It is not frame-accurate.
 - **Scenes do not store the clip file's contents**, only its path.
-- **No Ableton Link, no Art-Net/DMX out, no phone remote** — none of
+- **No DJ-link sync, no Art-Net/DMX out, no phone remote** — none of
   those were approved for v0.3.
 
 ## Settings screen + 16:9 layout (v0.4)
@@ -466,8 +466,8 @@ three equal rows, each panel scrolling internally.
 
 ## Projection mapping (v0.5)
 
-Keep it quirky, not a Resolume clone — the mapping is built out of
-BTVJ's own hardware language (tapes, pedals, VHS, PVM) instead of a
+Keep it quirky, not a clone of pro VJ software — the mapping is built out of
+BTVJ's own hardware language (tapes, pedals, VHS, CRT) instead of a
 CAD-style mapper.
 
 ### How the warp works
@@ -498,7 +498,7 @@ so what you pin is what the projector shows.
   space so the pattern warps with the quad — line the corners up
   against the grid instead of guessing.
 - **Presets:** flat, keystone (projector left / right / above /
-  below), trapezoid, and PVM (inset corners + barrel curl).
+  below), trapezoid, and curved CRT (inset corners + barrel curl).
 - **Map toggle on the performance screen:** the ◈ Map button tweaks
   corners mid-show without leaving the decks; full setup lives in
   Settings → Mapping.
@@ -528,7 +528,7 @@ so what you pin is what the projector shows.
   the VHS Tracking pedal.
 - **CRT corner curl:** per-surface Curl is barrel distortion, the
   same curve as the Scanlines / CRT pedal — map onto a curved
-  PVM-style screen.
+  curved-CRT-style screen.
 - **Tape-deck mapping:** save the whole mapping as a 📼 tape (name +
   spine colour) in Settings → Mapping or from the Map bar, and slot
   it back in later. Tapes persist in `localStorage` (`btvj.mapTapes`).
@@ -556,7 +556,7 @@ so what you pin is what the projector shows.
   Corner dragging, MIDI warp and the tape library are code-checked
   only; try them on a real projector.
 - The wireframe is drawn over the *preview* canvas, which is a
-  small PVM — fine for pinning, but the real check is the test
+  small CRT — fine for pinning, but the real check is the test
   pattern on the wall.
 - The Mask pedal is rect/ellipse only; polygon is surface-level.
 - Luma/deck masks key on luminance only (no chroma key).
@@ -586,8 +586,8 @@ for the 720p one:
   hidden at 1080p (the value readout says it), so the whole Preview
   panel fits rows 1–2 with no internal scrolling. Mixer faders grow
   to `clamp(90px, 12vh, 130px)` to fill row 3.
-- No restyle: the v0.4.1 skeuomorphic look (PVM bezel, Betacam
-  header, cream VU meters, wood trim, Boss pedals; TS9 green
+- No restyle: the v0.4.1 skeuomorphic look (CRT bezel, silver
+  header, cream VU meters, wood trim, stompbox pedals; green
   Overdrive, purple Phaser) is unchanged.
 
 Verified with real headless Electron screenshots, read back: a new
@@ -630,14 +630,14 @@ No image assets — the look is still pure CSS gradients/shadows:
 
 | Photo | Where it lands in BTVJ |
 |---|---|
-| Sony PVM CRT monitor | Preview panel: light-grey metal bezel, recessed curved-glass screen, small knobs underneath |
-| Sony Betacam VTR deck | Header: silver faceplate, tape slot, red LED version display; crossfader thumb is a round black jog dial with a red index line |
-| Realistic stereo mixing console | Mixer: black textured panel, cream VU meter faces, white/silver fader caps |
-| Yamaha EM-150 II | Mixer/Tap: black leatherette, gold headings, cream + red knobs, graphic-EQ style sliders |
-| Large wood-sided Yamaha console | Wood-grain side trim on the Mixer and Decks panels, coloured knob caps, red master fader caps |
-| Boss pedals grid | Pedalboard: one solid colour per pedal, black treadle footswitch, white knobs, label strip |
+| CRT monitor | Preview panel: light-grey metal bezel, recessed curved-glass screen, small knobs underneath |
+| VTR deck | Header: silver faceplate, tape slot, red LED version display; crossfader thumb is a round black jog dial with a red index line |
+| Stereo mixing console | Mixer: black textured panel, cream VU meter faces, white/silver fader caps |
+| Vintage mixer | Mixer/Tap: black leatherette, gold headings, cream + red knobs, graphic-EQ style sliders |
+| Large wood-sided console | Wood-grain side trim on the Mixer and Decks panels, coloured knob caps, red master fader caps |
+| Stompbox pedal grid | Pedalboard: one solid colour per pedal, black treadle footswitch, white knobs, label strip |
 
-Pedal colours: Overdrive is Tube Screamer **green**, Phaser is
+Pedal colours: Overdrive is **green**, Phaser is
 **purple** (Brendan, 6 Dec). To keep every pedal distinct, the
 clashes were reassigned: Bitcrusher (was purple) is now silver,
 Chromatic Aberration (was purple) is now cyan, Hue/Saturation
@@ -645,12 +645,20 @@ Chromatic Aberration (was purple) is now cyan, Hue/Saturation
 Scanlines (near-black green) are shade-distinct from the vivid
 Overdrive green and are unchanged.
 
-## v0.6 — Resolume / Arkaos gaps, all of them
+## v0.6.1 — trademark cleanup
 
-Built from the Resolume Arena/Avenue + Arkaos GrandVJ/MediaMaster
-research (report: `~/workspace/research_notes/resolume-arkaos-btvj-features-20261206-0020/report.md`).
+Naming-only release: borrowed feature names renamed to generic
+ones (Beat Loop, Line Landscape, Blobs, curved-CRT preset — no
+competitor or brand names anywhere in the app or this README).
+No behaviour change; old saved generator ids and mapping presets
+still load via a migration shim.
+
+## v0.6 — pro VJ feature gaps, all of them
+
+Built from research into pro VJ software
+(report: `~/workspace/research_notes/resolume-arkaos-btvj-features-20261206-0020/report.md`).
 Every gap in that report marked as fitting BTVJ, in the report's
-roadmap order. Still quirky, still not a Resolume clone — the new
+roadmap order. Still quirky, still not a clone of pro VJ software — the new
 stuff is in BTVJ's own language (tapes, pedals, FX Lab, teleprompter).
 
 ### Phase 1 — custom canvas / LED walls (the big one)
@@ -676,7 +684,7 @@ stuff is in BTVJ's own language (tapes, pedals, FX Lab, teleprompter).
 - **Output window control:** display choice, fullscreen vs
   windowed-at-exact-pixels (e.g. a 1366×336 window), actual output
   raster shown in Settings. BTVJ cannot create a display mode, like
-  Resolume — a true custom raster needs an OS/GPU custom resolution
+other VJ apps — a true custom raster needs an OS/GPU custom resolution
   or the LED processor's crop, and the UI says so.
 - **Surface input-rect + output-rect:** each mapping surface now
   has an input rect (which part of the canvas it samples, numeric
@@ -708,11 +716,11 @@ stuff is in BTVJ's own language (tapes, pedals, FX Lab, teleprompter).
   source change or scene fire, plus a per-layer Fire button.
   MIDI-learnable (`transition:<layer>`).
 - **Generative sources** (`src/renderer/generators.ts`): 11
-  file-free sources per layer — Lines, Line Scape, MetaBalls,
+  file-free sources per layer — Lines, Line Landscape, Blobs,
   Spiral, Checkerboard, Gradient, Grid, Rings, Sine Wave, Static,
   Solid Colour — one GEN_FRAG shader, speed/density/hue sliders,
-  sound-reactive, through pedals like any deck source. Line Scape
-  and MetaBalls are approximations.
+  sound-reactive, through pedals like any deck source. Line Landscape
+  and Blobs are approximations.
 
 ### Phase 2 — transport, animation, preview, presets, lyrics
 
@@ -722,7 +730,7 @@ grid is untouched, so the 720p fit is preserved.
 
 - **Clip transport:** per-layer cue points (named marks on a tape
   counter, max 16), in/out trim, play modes loop / bounce /
-  play-once / play-once-and-hold, BeatLoopr 1/2/4 beats on the tap
+  play-once / play-once-and-hold, Beat Loop 1/2/4 beats on the tap
   BPM clock, random-position jump. Bounce is honest frame-stepped
   reverse — HTML video can't play backwards, and the UI says so.
   Transport runs in the control window; the output follows via the
@@ -775,13 +783,13 @@ grid is untouched, so the 720p fit is preserved.
   frame rate on a real machine at 4 layers / large canvas is
   unverified — the per-layer ½-res and global ½-res settings are
   the escape hatch.
-- DJ-sync via TrackDJ / ProDJLink (report gap 14) is deferred —
+- DJ sync via DJ software link protocols (report gap 14) is deferred —
   noted as "maybe later", not built.
 - Deliberately NOT built (out of scope, per the report): DMX /
-  Art-Net / Kling-Net pixel out, SMPTE, multi-server
-  Remote Player / MediaHub, HDR LED-processor modes, MA-Net / GDTF /
-  MSEX / CITP, capture-card out, 8K/16K scale. Also still NOT
-  approved: Ableton Link, Art-Net/DMX out, phone remote.
+  Art-Net pixel out, timecode sync, multi-server remote players /
+  media sync, HDR LED-processor modes, lighting-desk fixture
+  protocols, capture-card out, 8K/16K scale. Also still NOT
+  approved: DJ-link sync, Art-Net/DMX out, phone remote.
 - Converter never ran on a real clip in the sandbox (none there);
   lyrics load, relink, MIDI transition learn and the FX Lab panels
   haven't been clicked through live (the Lab JSX executed
@@ -799,9 +807,9 @@ grid is untouched, so the 720p fit is preserved.
 | Ghost Arcade library browser + Install | Works (needs network to fetch the catalog; offline shows a retry). Catalog provides no thumbnails. |
 | ISF loader (float/bool/color/point2D/event/audio inputs) | Works. Verified against real Ghost Arcade shaders (see below). Generator shaders only; no image inputs, no Shadertoy, no multi-pass. |
 | Pedalboard (18 pedals: 8 audio DSP + 10 video FX, reorder, bypass, wet/dry, MIDI Learn) | Works. GLSL post pass + JS compressor envelope. Per layer, max 8 in the chain; plus a master chain (v0.6) and named presets. |
-| A/B decks + crossfader (MIDI-learnable) | Works. Now 4 layers (A/B crossfader + C/D overlay), per-layer blend modes, transitions, generators, cue/in-out/BeatLoopr transport (v0.6). |
+| A/B decks + crossfader (MIDI-learnable) | Works. Now 4 layers (A/B crossfader + C/D overlay), per-layer blend modes, transitions, generators, cue/in-out/Beat Loop transport (v0.6). |
 | Scenes / cue list + autopilot | Works. Save/fire/prev/next, MIDI note + CC learn, autopilot every N bars at tap BPM. |
-| Tap BPM | Works. Median of last taps; overrides mic beat; back to audio. No Ableton Link. |
+| Tap BPM | Works. Median of last taps; overrides mic beat; back to audio. No DJ-link sync. |
 | Video clips + live camera | Works in code; clip/camera need real files and a real camera to verify (see below). |
 | Text overlay | Works. One OSD line, 5 positions, size, MIDI toggle. |
 | Recording (WebM) | Works in code; the Save-dialog round trip is not verified in the sandbox (see below). |

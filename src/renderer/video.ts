@@ -47,7 +47,7 @@ export function useVideoSources() {
   const [camError, setCamError] = useState<string[]>(['', '', '', ''])
   const [clipError, setClipError] = useState<string[]>(['', '', '', ''])
   // --- Clip transport (v0.6 Phase 2) ---
-  /** BeatLoopr anchor: where the re-loop slice starts (set when the
+  /** Beat Loop anchor: where the re-loop slice starts (set when the
    *  loop is switched on). */
   const beatAnchorRef = useRef<(number | null)[]>([null, null, null, null])
   const beatLoopRef = useRef<(0 | 1 | 2 | 4)[]>([0, 0, 0, 0])
@@ -198,7 +198,7 @@ export function useVideoSources() {
   )
 
   /**
-   * Per-frame clip transport: in/out trim, play modes, BeatLoopr.
+   * Per-frame clip transport: in/out trim, play modes, Beat Loop.
    * Call every animation frame from the control tick (the output
    * window follows via the existing videoTimes sync). `dt` is
    * seconds since the last tick. Returns 'once-done' when a
@@ -250,14 +250,14 @@ export function useVideoSources() {
       }
 
       if (!config.playing || el.paused) {
-        // Paused decks don't advance — but keep the BeatLoopr
+        // Paused decks don't advance — but keep the Beat Loop
         // anchor honest for when play resumes.
         if (config.beatLoop === 0) beatAnchorRef.current[deck] = null
         return null
       }
       let t = el.currentTime
 
-      // BeatLoopr anchor: (re)set when the loop is switched on.
+      // Beat Loop anchor: (re)set when the loop is switched on.
       if (config.beatLoop !== beatLoopRef.current[deck]) {
         beatLoopRef.current[deck] = config.beatLoop
         beatAnchorRef.current[deck] = config.beatLoop > 0 ? Math.max(inT, t) : null

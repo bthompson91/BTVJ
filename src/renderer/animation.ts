@@ -1,7 +1,7 @@
 // Parameter animation — BTVJ v0.6 Phase 2 (report gaps 5 + 6).
 //
-// Resolume model, BTVJ-sized: animate any knob on a loop
-// (Timeline), link several params to one macro dial (Dashboard),
+// Animate any knob on a loop
+// (Timeline), link several params to one macro dial,
 // follow a clip's playhead (Clip Position), and route an FFT band
 // to any knob (per-parameter FFT).
 //

@@ -56,19 +56,19 @@ export type MapSurface = {
   /** Per-surface brightness (0..2) and gamma (0.25..3). */
   brightness: number
   gamma: number
-  /** CRT corner curl, 0..1 (barrel distortion, PVM-style). */
+  /** CRT corner curl, 0..1 (barrel distortion, curved-CRT style). */
   curl: number
   /** Edge-blend widths (UV, 0..0.5) for projector overlap: L/R/T/B. */
   blend: { left: number; right: number; top: number; bottom: number }
   /** v0.6 input rect: which part of the canvas this surface samples
-   *  (UV, 0..1) — Resolume's Input Selection half. The corners stay
+   *  (UV, 0..1) — the input-selection half. The corners stay
    *  as the output placement (Output Transformation half). */
   inputRect: { x: number; y: number; w: number; h: number }
   /** Rotation of the sampled input, degrees (LED panels are often
    *  mounted rotated). 0 / 90 / 270. */
   rotation: 0 | 90 | 270
   /** v0.6 Phase 2 — how the surface's input rect fits its output
-   *  quad (Resolume Slice Transform): 'stretch' warps the input
+   *  quad (slice transform): 'stretch' warps the input
    *  to the quad (the old behaviour), 'fill' crops the input so it
    *  covers the quad with no distortion, 'fit' shows the whole
    *  input letterboxed inside the quad. */
@@ -345,7 +345,7 @@ export type MapPreset =
   | 'keystone-top'
   | 'keystone-bottom'
   | 'trapezoid'
-  | 'pvm'
+  | 'curvedcrt'
 
 export const MAP_PRESETS: { id: MapPreset; label: string }[] = [
   { id: 'identity', label: 'Flat — full frame' },
@@ -354,13 +354,15 @@ export const MAP_PRESETS: { id: MapPreset; label: string }[] = [
   { id: 'keystone-top', label: 'Keystone — projector above' },
   { id: 'keystone-bottom', label: 'Keystone — projector below' },
   { id: 'trapezoid', label: 'Trapezoid — wide at the bottom' },
-  { id: 'pvm', label: 'PVM — curved CRT screen' },
+  { id: 'curvedcrt', label: 'Curved CRT — curved CRT screen' },
 ]
 
-/** Corner pinning for a preset, plus its curl (PVM only). */
+/** Corner pinning for a preset, plus its curl (curved CRT only). */
 export function presetCorners(
   preset: MapPreset,
 ): { corners: [MapCorner, MapCorner, MapCorner, MapCorner]; curl: number } {
+  // v0.6.1 rename: old saved preset id maps to the new generic name.
+  if ((preset as string) === 'pvm') preset = 'curvedcrt'
   switch (preset) {
     case 'keystone-left':
       return {
@@ -412,7 +414,7 @@ export function presetCorners(
         ],
         curl: 0,
       }
-    case 'pvm':
+    case 'curvedcrt':
       return {
         corners: [
           { x: 0.06, y: 0.06 },
@@ -489,7 +491,7 @@ export function effectiveMapping(
   }
 }
 
-/** Resolume's "Match Output Shape": set the surface's input rect
+/** "Match Output Shape": set the surface's input rect
  *  to the aspect of its output quad, centred on the current rect's
  *  centre (clamped to the canvas). Pixel-perfect for LED pixelmaps. */
 export function matchOutputShape(surface: MapSurface): MapSurface {

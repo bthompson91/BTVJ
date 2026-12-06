@@ -2,7 +2,7 @@
 //
 // A preset is a saved pedal chain (up to 8 pedals, in order). Save
 // one from any layer, fire it onto any layer — firing a preset is
-// the BTVJ version of Resolume's "effect clip": the chain lands on
+// an "effect clip": the chain lands on
 // a layer like a scene lands on the show. Presets live in
 // localStorage (btvj.pedalPresets); they are performance data, not
 // files in the repo.

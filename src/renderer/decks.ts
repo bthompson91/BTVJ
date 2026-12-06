@@ -32,7 +32,7 @@ import {
 
 export type DeckSourceKind = 'shader' | 'clip' | 'camera' | 'generator'
 
-/** Per-layer blend mode (composite pass, Resolume set). */
+/** Per-layer blend mode (composite pass, standard set). */
 export type BlendMode =
   | 'add'
   | 'multiply'
@@ -83,12 +83,12 @@ export type DeckConfig = {
   /** Bypass: layer is skipped in the composite (pedals still run). */
   bypassed: boolean
   /** Per-layer render-res reduction (0.5 / 0.75 / 1.0) — the
-   *  Resolume layer-W/H trick: render small, composite big. */
+   *  Render small, composite big: render at a reduced res, composite up. */
   renderScale: 0.5 | 0.75 | 1
   /** Transition fired when this layer's source changes / a scene fires. */
   transition: TransitionId
   transitionParams: TransitionParams
-  /** v0.6 Phase 2 — clip transport (Resolume gap 3). Cue points
+  /** v0.6 Phase 2 — clip transport. Cue points
    *  are named marks at a time in the clip; in/out trim the loop;
    *  playMode picks the loop behaviour; beatLoop re-loops a
    *  1/2/4-beat slice live (0 = off). Only meaningful for kind

@@ -1,4 +1,4 @@
-// Alley-style converter — BTVJ v0.6 Phase 2 (report gap 15).
+// Built-in converter — BTVJ v0.6 Phase 2 (report gap 15).
 //
 // Re-encode a clip to .webm (VP9/VP8, whatever this Chromium
 // supports) by playing it through a hidden <video> element, drawing

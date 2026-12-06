@@ -4,7 +4,7 @@
 // tap intervals. The tap clock then drives a beat pulse that feeds
 // the shader's u_beat (ring / brightness / strobe timing) in place
 // of the audio beat detection. "Back to audio" returns to mic beat
-// detection. No Ableton Link — that was not approved for v0.3.
+// detection. No DJ-link sync — that was not approved for v0.3.
 
 import { useCallback, useRef, useState } from 'react'
 

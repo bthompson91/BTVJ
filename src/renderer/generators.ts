@@ -1,8 +1,8 @@
 // Built-in generative sources — BTVJ v0.6 Phase 1 (report gap 7).
 //
 // File-free visuals, selectable per layer as source kind
-// 'generator' — the Resolume source bank (Lines, Line Scape,
-// MetaBalls, Spiral, Checkerboard, Gradient, Grid, Rings, Sine Wave,
+// 'generator' — a built-in source bank (Lines, Line Landscape,
+// Blobs, Spiral, Checkerboard, Gradient, Grid, Rings, Sine Wave,
 // Static, Solid Colour). One GEN_FRAG shader with a mode uniform;
 // params are speed / density / hue per generator, shown as sliders.
 // Sound-reactive where sensible: bass pumps scale, beat flashes,
@@ -10,8 +10,8 @@
 
 export type GeneratorId =
   | 'lines'
-  | 'linescape'
-  | 'metaballs'
+  | 'linelandscape'
+  | 'blobs'
   | 'spiral'
   | 'checkerboard'
   | 'gradient'
@@ -40,8 +40,8 @@ export const GENERATOR_DEFS: {
   mode: number
 }[] = [
   { id: 'lines', label: 'Lines', description: 'Moving scanlines — the LED-wall classic.', mode: 0 },
-  { id: 'linescape', label: 'Line Scape', description: 'Animated noise lines, a wavy landscape.', mode: 1 },
-  { id: 'metaballs', label: 'MetaBalls', description: 'Four blobs merging and splitting.', mode: 2 },
+  { id: 'linelandscape', label: 'Line Landscape', description: 'Animated noise lines, a wavy landscape.', mode: 1 },
+  { id: 'blobs', label: 'Blobs', description: 'Four blobs merging and splitting.', mode: 2 },
   { id: 'spiral', label: 'Spiral', description: 'A rotating spiral that breathes on the bass.', mode: 3 },
   { id: 'checkerboard', label: 'Checkerboard', description: 'Hard checkerboard, scrolling on the beat.', mode: 4 },
   { id: 'gradient', label: 'Gradient', description: 'A slow two-colour wash.', mode: 5 },
@@ -68,5 +68,8 @@ export function validGenParams(raw: unknown): GeneratorParams {
 }
 
 export function validGeneratorId(raw: unknown): GeneratorId {
+  // v0.6.1 rename: old saved ids map to the new generic names.
+  if (raw === 'linescape') return 'linelandscape'
+  if (raw === 'metaballs') return 'blobs'
   return GENERATOR_DEFS.some((g) => g.id === raw) ? (raw as GeneratorId) : 'lines'
 }

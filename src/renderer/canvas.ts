@@ -1,11 +1,11 @@
 // Custom canvas / LED walls — BTVJ v0.6 Phase 1.
 //
-// Three numbers are independent (Resolume/Arkaos model, report §5):
+// Three numbers are independent (see the research report, §5):
 //   (a) the control UI layout — stays 1920x1080-first, never redesigned;
 //   (b) the composition canvas W x H — the size the WebGL mix is
 //       rendered at (this file);
 //   (c) the physical output raster — whatever display / window the
-//       quad is shown on. BTVJ, like Resolume, cannot create a display
+//       quad is shown on. BTVJ cannot create a display
 //       mode: a true custom raster (e.g. 1366x336 as the *display*)
 //       needs an OS/GPU custom resolution or the LED processor's crop.
 //       BTVJ can only offer the window/frame at that size inside a
