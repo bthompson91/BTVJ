@@ -3,24 +3,55 @@ import { useAudioAnalyser } from './audio'
 import { useMidi } from './midi'
 import { VisualRenderer, type DeckRenderInput } from './visuals'
 import {
+  BLEND_MODES,
   DEFAULT_OVERLAY,
+  LAYER_LABELS,
+  PLAY_MODES,
   loadDecks,
   loadOverlay,
   loadScenes,
+  newCuePointId,
   newSceneId,
   saveDecks,
   saveOverlay,
   saveScenes,
+  type BlendMode,
   type DeckConfig,
   type DeckState,
+  type LayerIndex,
   type OverlayState,
   type Scene,
 } from './decks'
+import {
+  CANVAS_PRESETS,
+  FIT_MODE_LABELS,
+  canvasAspect,
+  canvasWarning,
+  loadCanvas,
+  panelGridRects,
+  panelGridTotal,
+  saveCanvas,
+  type CanvasState,
+  type FitMode,
+} from './canvas'
+import {
+  GENERATOR_DEFS,
+  type GeneratorId,
+} from './generators'
+import {
+  TRANSITION_DEFS,
+  newTransitionRuntime,
+  stepTransition,
+  transitionMode,
+  type TransitionRuntime,
+} from './transitions'
+import { defaultLayerComposite, type LayerComposite } from './visuals'
 import {
   MAP_PRESETS,
   effectiveMapping,
   loadMapping,
   loadTapes,
+  matchOutputShape,
   newTape,
   presetCorners,
   saveMapping,
@@ -36,7 +67,44 @@ import {
   type TestPattern,
 } from './mapping'
 import { useTapTempo } from './tempo'
-import { CAMERA_DEVICE_KEY, useVideoSources } from './video'
+import { CAMERA_DEVICE_KEY, filePathToUrl, useVideoSources } from './video'
+import {
+  computeFrameOverrides,
+  listTargets,
+  loadAnimation,
+  newAnimId,
+  resolveTarget,
+  saveAnimation,
+  type AnimationState,
+  type FrameOverrides,
+} from './animation'
+import {
+  defaultPalette,
+  hexToHue,
+  loadPalette,
+  rgbToHex as paletteRgbToHex,
+  savePalette,
+  type PaletteState,
+} from './palette'
+import {
+  cloneChainForFire,
+  loadPedalPresets,
+  newPresetId,
+  savePedalPresets,
+  type PedalPreset,
+} from './pedalPresets'
+import {
+  defaultLyrics,
+  loadLyrics,
+  parseLyrics,
+  saveLyrics,
+  type LyricState,
+} from './lyrics'
+import { createUndoStack, type UndoStack } from './undo'
+import {
+  converterSupported,
+  convertClipToWebm,
+} from './convert'
 import { useRecorder } from './recording'
 import {
   isAudioDriven,
@@ -66,6 +134,7 @@ import {
   DEFAULT_PARAMS,
   PARAM_DEFS,
   type AudioLevels,
+  type ParamKey,
   type Params,
   type VisualState,
 } from './types'
@@ -114,6 +183,32 @@ function effectiveAudio(audio: AudioLevels, micOn: boolean): AudioLevels {
   return { bass: idle * 0.6, mid: idle * 0.4, treble: idle * 0.3, level: idle, beat: 0 }
 }
 
+/** Build the 4-layer composite spec from decks + live transition progress. */
+function buildComposite(
+  decks: DeckConfig[],
+  runtimes: TransitionRuntime[],
+  xfade: number,
+  overrides?: FrameOverrides,
+): { xfade: number; layers: LayerComposite[] } {
+  return {
+    xfade: overrides?.crossfade ?? xfade,
+    layers: decks.map((deck, i) => {
+      const rt = runtimes[i] ?? newTransitionRuntime()
+      const blend = Math.max(0, BLEND_MODES.findIndex((b) => b.id === deck.blend))
+      return {
+        ...defaultLayerComposite(overrides?.layerOpacity ? overrides.layerOpacity[i] : deck.opacity),
+        blend,
+        solo: deck.solo,
+        bypassed: deck.bypassed,
+        transType: transitionMode(deck.transition),
+        transProgress: rt.progress,
+        transP0: deck.transitionParams.p0,
+        transP1: deck.transitionParams.p1,
+      }
+    }),
+  }
+}
+
 export default function App() {
   if (isOutput) return <OutputView />
   return <ControlView />
@@ -145,7 +240,8 @@ function OutputView() {
   const overlayRef = useRef<OverlayState>({ ...DEFAULT_OVERLAY })
   const isfCacheRef = useRef(new Map<string, IsfShader>())
   const failedRef = useRef(new Set<string>())
-  const appliedVideoRef = useRef(['', ''])
+  const appliedVideoRef = useRef(['', '', '', ''])
+  const lastCanvasRef = useRef('')
   const video = useVideoSources()
 
   useEffect(() => {
@@ -172,11 +268,19 @@ function OutputView() {
       const time = s.time || (performance.now() - start) / 1000
       const audio = effectiveAudio(s.audio, s.audio.level > 0)
 
-      // v0.3 decks: render both sides of the mix, crossfade, present.
+      // v0.6: canvas size + fit mode come with the state.
+      if (s.canvas) {
+        const key = JSON.stringify(s.canvas)
+        if (key !== lastCanvasRef.current) {
+          lastCanvasRef.current = key
+          renderer.setCanvasState(s.canvas)
+        }
+      }
+      // v0.6 decks: 4 layers, composite with blend modes.
       if (s.decks) {
         const decks = s.decks
         decks.forEach((deck, i) => {
-          const slot = i as 0 | 1
+          const slot = i
           // Keep this window's video elements in line with the deck.
           const key = `${deck.kind}:${deck.clipPath ?? ''}:${deck.playing ? 'play' : 'pause'}`
           if (appliedVideoRef.current[i] !== key) {
@@ -215,38 +319,44 @@ function OutputView() {
             kind: deck.kind,
             shaderId: deck.shaderId,
             shader,
+            generatorId: deck.generatorId,
+            genParams: deck.genParams,
+            renderScale: deck.renderScale ?? 1,
             values: deck.isfValues ?? {},
             params: s.params,
             audio,
             time,
-            video: deck.kind === 'shader' ? null : video.getVideo(i as 0 | 1),
+            video: deck.kind === 'shader' || deck.kind === 'generator' ? null : video.getVideo(i),
             pedals: deck.pedals ?? [],
           }
         })
-        try {
-          renderer.renderDeck(0, inputs[0])
-        } catch (err) {
-          console.error('Output: deck A render failed, falling back to built-in:', err)
-          if (inputs[0].shader) failedRef.current.add(inputs[0].shaderId)
-          renderer.renderDeck(0, { ...inputs[0], shader: null })
+        for (let i = 0; i < 4; i++) {
+          try {
+            renderer.renderDeck(i, inputs[i])
+          } catch (err) {
+            console.error(`Output: layer ${LAYER_LABELS[i]} render failed, falling back to built-in:`, err)
+            if (inputs[i].shader) failedRef.current.add(inputs[i].shaderId)
+            try {
+              renderer.renderDeck(i, { ...inputs[i], shader: null })
+            } catch {
+              /* builtin failed too */
+            }
+          }
         }
-        try {
-          renderer.renderDeck(1, inputs[1])
-        } catch (err) {
-          console.error('Output: deck B render failed, falling back to built-in:', err)
-          if (inputs[1].shader) failedRef.current.add(inputs[1].shaderId)
-          renderer.renderDeck(1, { ...inputs[1], shader: null })
-        }
-        // v0.5 mapping: mix into the mapping texture, then draw each
-        // surface warped; otherwise the plain mix straight to screen.
+        const spec = buildComposite(decks, s.transitions ?? [], s.crossfade ?? 0)
+        // v0.5 mapping: composite into the mapping texture, then draw
+        // each surface warped; otherwise the plain composite to screen.
+        // v0.6 Phase 2: the master chain runs between composite and
+        // present, in both paths.
         const eff = s.mapping?.enabled
           ? effectiveMapping(s.mapping, time, audio.beat)
           : null
+        renderer.renderCompositeToTexture(spec.xfade, spec.layers)
+        renderer.applyMasterPedals(s.masterPedals ?? [], audio, time)
         if (eff && eff.surfaces.length > 0) {
-          renderer.renderMixToTexture(s.crossfade ?? 0, decks[0].opacity, decks[1].opacity)
           renderer.presentMapped(eff.surfaces, eff.testPattern)
         } else {
-          renderer.presentMix(s.crossfade ?? 0, decks[0].opacity, decks[1].opacity)
+          renderer.presentFit()
         }
         return
       }
@@ -298,10 +408,11 @@ function OutputView() {
     return () => window.clearInterval(id)
   }, [])
 
+  const canvasH = stateRef.current.canvas?.height ?? 1080
   return (
     <div className="output-wrap">
       <canvas ref={canvasRef} className="output-canvas" />
-      <OverlayView overlay={overlay} scale={2} />
+      <OverlayView overlay={overlay} scale={2 * (canvasH / 1080)} />
     </div>
   )
 }
@@ -362,41 +473,145 @@ function ControlView() {
   // v0.4: performance view vs Settings screen. Both stay mounted —
   // the Settings screen is a view switch, not an unmount, so the
   // render loop keeps running and the show never stops behind it.
-  const [view, setView] = useState<'performance' | 'settings'>('performance')
+  const [view, setView] = useState<'performance' | 'settings' | 'lab'>('performance')
   const [params, setParams] = useState<Params>(DEFAULT_PARAMS)
   const paramsRef = useRef(params)
   paramsRef.current = params
 
   const audio = useAudioAnalyser()
 
-  // --- Decks (v0.3): two sources, each with its own pedal chain ---
-  const [decks, setDecks] = useState<[DeckConfig, DeckConfig]>(loadDecks)
+  // --- Layers (v0.6): 4 decks A/B/C/D, each with its own pedal chain ---
+  const [decks, setDecks] = useState<[DeckConfig, DeckConfig, DeckConfig, DeckConfig]>(loadDecks)
+  // --- Custom canvas (v0.6) ---
+  const [canvasState, setCanvasState] = useState<CanvasState>(loadCanvas)
+  const canvasRef = useRef(canvasState)
+  canvasRef.current = canvasState
+  const setCanvas = (next: CanvasState) => {
+    setCanvasState(next)
+    saveCanvas(next)
+  }
+  // --- Transitions (v0.6): per-layer runtime progress, driven in the tick ---
+  const transitionsRef = useRef<TransitionRuntime[]>([
+    newTransitionRuntime(), newTransitionRuntime(), newTransitionRuntime(), newTransitionRuntime(),
+  ])
+  const triggerTransition = (i: number) => {
+    transitionsRef.current[i] = { progress: 0, elapsed: 0 }
+  }
+  const triggerAllTransitions = () => {
+    for (let i = 0; i < 4; i++) triggerTransition(i)
+  }
+  // Source signature per layer — a change fires that layer's transition.
+  const sourceSigRef = useRef<string[]>(['', '', '', ''])
   const decksRef = useRef(decks)
   decksRef.current = decks
   const compStateRef = useRef(createCompressorState())
   const lastTickRef = useRef(performance.now())
 
-  const persistDecks = useCallback((next: [DeckConfig, DeckConfig]) => {
+  // --- v0.6 Phase 2: animation / FFT / macros (animation.ts) ---
+  const [animation, setAnimationState] = useState<AnimationState>(loadAnimation)
+  const animationRef = useRef(animation)
+  animationRef.current = animation
+  const setAnimation = useCallback((next: AnimationState) => {
+    setAnimationState(next)
+    saveAnimation(next)
+  }, [])
+  const updateAnimation = useCallback(
+    (fn: (a: AnimationState) => AnimationState) => {
+      setAnimation(fn(JSON.parse(JSON.stringify(animationRef.current)) as AnimationState))
+    },
+    [setAnimation],
+  )
+  // --- v0.6 Phase 2: colour palette (palette.ts) ---
+  const [palette, setPaletteState] = useState<PaletteState>(loadPalette)
+  const paletteRef = useRef(palette)
+  paletteRef.current = palette
+  const setPalette = useCallback((next: PaletteState) => {
+    setPaletteState(next)
+    savePalette(next)
+  }, [])
+  const paletteBeatRef = useRef(0)
+  // --- v0.6 Phase 2: pedal presets + master chain ---
+  const [pedalPresets, setPedalPresetsState] = useState<PedalPreset[]>(loadPedalPresets)
+  const setPedalPresets = useCallback((next: PedalPreset[]) => {
+    setPedalPresetsState(next)
+    savePedalPresets(next)
+  }, [])
+  const [masterPedals, setMasterPedalsState] = useState<PedalInstance[]>(() => {
+    try {
+      const raw = JSON.parse(localStorage.getItem('btvj.masterPedals') ?? '[]') as unknown
+      if (!Array.isArray(raw)) return []
+      return raw
+        .filter((p): p is PedalInstance => !!p && typeof p === 'object' && typeof (p as PedalInstance).type === 'string')
+        .slice(0, 8)
+        .map((p) => ({ id: typeof p.id === 'string' ? p.id : newPedal(p.type).id, type: p.type, enabled: p.enabled !== false, wet: typeof p.wet === 'number' ? p.wet : 1, params: { ...(p.params ?? {}) } }))
+    } catch {
+      return []
+    }
+  })
+  const masterPedalsRef = useRef(masterPedals)
+  masterPedalsRef.current = masterPedals
+  const setMasterPedals = useCallback((next: PedalInstance[]) => {
+    setMasterPedalsState(next)
+    try {
+      localStorage.setItem('btvj.masterPedals', JSON.stringify(next))
+    } catch {
+      /* ignore */
+    }
+  }, [])
+  // --- v0.6 Phase 2: lyrics teleprompter (lyrics.ts) ---
+  const [lyrics, setLyricsState] = useState<LyricState>(loadLyrics)
+  const lyricsRef = useRef(lyrics)
+  lyricsRef.current = lyrics
+  const setLyrics = useCallback((next: LyricState) => {
+    setLyricsState(next)
+    saveLyrics(next)
+  }, [])
+  // --- v0.6 Phase 2: undo (undo.ts) — session-only stack ---
+  const undoRef = useRef<UndoStack>(createUndoStack(50))
+  const [undoSize, setUndoSize] = useState(0)
+  // --- v0.6 Phase 2: cue monitor (preview-before-live) ---
+  const [cueLayer, setCueLayer] = useState<number | null>(null)
+  const cueLayerRef = useRef(cueLayer)
+  cueLayerRef.current = cueLayer
+  const cueCanvasRef = useRef<HTMLCanvasElement>(null)
+  // --- v0.6 Phase 2: clip durations (for the tape counters) ---
+  const [clipDurations, setClipDurations] = useState<[number, number, number, number]>([0, 0, 0, 0])
+  const [clipTimes, setClipTimes] = useState<[number, number, number, number]>([0, 0, 0, 0])
+  // --- v0.6 Phase 2: eyedropper pick request (preview click) ---
+  const eyedropRef = useRef<{ x: number; y: number } | null>(null)
+  const [eyedropArmed, setEyedropArmed] = useState(false)
+  // --- v0.6 Phase 2: media manager + converter ---
+  const [clipStatus, setClipStatus] = useState<Record<number, 'ok' | 'missing' | 'unknown'>>({})
+  const [convertState, setConvertState] = useState<{ layer: number; progress: number; status: string } | null>(null)
+  const convertAbortRef = useRef<AbortController | null>(null)
+  // --- v0.6 Phase 2: second output display picker ---
+  const [output2DisplayId, setOutput2DisplayId] = useState<number | ''>('')
+  // --- v0.6 Phase 2: library browser preview (render on selection) ---
+  const [libPreviewId, setLibPreviewId] = useState<string | null>(null)
+
+  const persistDecks = useCallback((next: [DeckConfig, DeckConfig, DeckConfig, DeckConfig]) => {
     setDecks(next)
     saveDecks(next)
   }, [])
 
   const updateDeck = useCallback(
-    (i: 0 | 1, patch: Partial<DeckConfig>) => {
-      const next = [...decksRef.current] as [DeckConfig, DeckConfig]
+    (i: number, patch: Partial<DeckConfig>) => {
+      const next = [...decksRef.current] as [DeckConfig, DeckConfig, DeckConfig, DeckConfig]
       next[i] = { ...next[i], ...patch }
       persistDecks(next)
     },
     [persistDecks],
   )
+  const updateDeckRef = useRef(updateDeck)
+  updateDeckRef.current = updateDeck
 
   const updateDeckPedal = useCallback(
     (
-      deckIndex: 0 | 1,
+      deckIndex: number,
       id: string,
       patch: Partial<PedalInstance> | ((p: PedalInstance) => PedalInstance),
     ) => {
-      const next = [...decksRef.current] as [DeckConfig, DeckConfig]
+      const next = [...decksRef.current] as [DeckConfig, DeckConfig, DeckConfig, DeckConfig]
       next[deckIndex] = {
         ...next[deckIndex],
         pedals: next[deckIndex].pedals.map((p) =>
@@ -409,7 +624,7 @@ function ControlView() {
   )
 
   const setDeckPedalParam = useCallback(
-    (deckIndex: 0 | 1, id: string, key: string, value: number) => {
+    (deckIndex: number, id: string, key: string, value: number) => {
       updateDeckPedal(deckIndex, id, (p) => ({
         ...p,
         params: { ...p.params, [key]: value },
@@ -421,7 +636,7 @@ function ControlView() {
   const failedShaderRef = useRef(new Set<string>())
 
   const setDeckShader = useCallback(
-    (i: 0 | 1, id: string) => {
+    (i: number, id: string) => {
       failedShaderRef.current.delete(id)
       updateDeck(i, { shaderId: id, kind: 'shader' })
     },
@@ -490,10 +705,45 @@ function ControlView() {
   )
   const [tapes, setTapes] = useState<MapTape[]>(loadTapes)
   const [tapeName, setTapeName] = useState('')
+
+  // --- v0.6 Phase 2: undo (gap 15) ---
+  const pushUndo = useCallback(() => {
+    undoRef.current.push({
+      decks: JSON.parse(JSON.stringify(decksRef.current)),
+      params: { ...paramsRef.current },
+      crossfade: crossfadeRef.current,
+      overlay: { ...overlayRef.current },
+      mapping: JSON.parse(JSON.stringify(mappingRef.current)),
+      masterPedals: JSON.parse(JSON.stringify(masterPedalsRef.current)),
+    })
+    setUndoSize(undoRef.current.size)
+  }, [])
+  const doUndo = useCallback(() => {
+    const snap = undoRef.current.pop()
+    setUndoSize(undoRef.current.size)
+    if (!snap) return
+    if (Array.isArray(snap.decks) && (snap.decks as unknown[]).length === 4) {
+      persistDecks(JSON.parse(JSON.stringify(snap.decks)) as [DeckConfig, DeckConfig, DeckConfig, DeckConfig])
+    }
+    if (snap.params && typeof snap.params === 'object') setParams({ ...(snap.params as Params) })
+    if (typeof snap.crossfade === 'number') setCrossfade(snap.crossfade)
+    if (snap.overlay && typeof snap.overlay === 'object') setOverlay({ ...(snap.overlay as OverlayState) })
+    if (snap.mapping && typeof snap.mapping === 'object') {
+      setMapping(JSON.parse(JSON.stringify(snap.mapping)) as MappingState)
+    }
+    if (Array.isArray(snap.masterPedals)) {
+      setMasterPedals(JSON.parse(JSON.stringify(snap.masterPedals)) as PedalInstance[])
+    }
+    triggerAllTransitions()
+  }, [persistDecks, setCrossfade, setOverlay, setMapping, setMasterPedals])
   /** Map mode: the wireframe + corner handles over the preview. */
   const [mapMode, setMapMode] = useState(false)
   /** Selected corner of the selected surface: 0 TL, 1 TR, 2 BR, 3 BL. */
   const [selectedCorner, setSelectedCorner] = useState(0)
+  /** Panel-grid helper spec (v0.6): LED panel size + layout. */
+  const [panelSpec, setPanelSpec] = useState({
+    panelW: 128, panelH: 128, across: 7, down: 6, gap: 0, dead: '',
+  })
   /** Polygon mode: clicking the preview adds a point to the mask. */
   const [polyAddMode, setPolyAddMode] = useState(false)
 
@@ -536,10 +786,12 @@ function ControlView() {
 
   const fireScene = useCallback(
     (scene: Scene) => {
+      pushUndo()
       // Deep-copy so the live decks never share pedal objects with
       // the stored snapshot.
-      const copy = JSON.parse(JSON.stringify(scene.decks)) as [DeckConfig, DeckConfig]
+      const copy = JSON.parse(JSON.stringify(scene.decks)) as [DeckConfig, DeckConfig, DeckConfig, DeckConfig]
       persistDecks(copy)
+      triggerAllTransitions()
       setParams({ ...scene.params })
       setCrossfade(scene.crossfade)
       setIsfValues((prev) => {
@@ -558,7 +810,7 @@ function ControlView() {
       }
       setActiveSceneId(scene.id)
     },
-    [persistDecks, setCrossfade, setOverlay, setMapping],
+    [persistDecks, setCrossfade, setOverlay, setMapping, pushUndo],
   )
 
   const fireNextScene = useCallback(() => {
@@ -580,7 +832,7 @@ function ControlView() {
     const scene: Scene = {
       id: newSceneId(),
       name,
-      decks: JSON.parse(JSON.stringify(decksRef.current)) as [DeckConfig, DeckConfig],
+      decks: JSON.parse(JSON.stringify(decksRef.current)) as [DeckConfig, DeckConfig, DeckConfig, DeckConfig],
       params: { ...paramsRef.current },
       crossfade: crossfadeRef.current,
       isfValues: JSON.parse(JSON.stringify(isfValuesRef.current)) as Record<
@@ -644,6 +896,18 @@ function ControlView() {
         }
         return true
       }
+      // v0.6 Phase 2: per-layer transition fire — "transition:0"
+      // … "transition:3" or "transition:A" … "transition:D".
+      if (target.startsWith('transition:')) {
+        if (normalised > 0.5) {
+          const raw = target.slice('transition:'.length).toUpperCase()
+          const idx = 'ABCD'.includes(raw)
+            ? 'ABCD'.indexOf(raw)
+            : Number(raw)
+          if (Number.isFinite(idx) && idx >= 0 && idx <= 3) triggerTransition(idx)
+        }
+        return true
+      }
       return false
     },
     [setCrossfade, setOverlay, fireNextScene, firePrevScene, fireScene],
@@ -652,6 +916,17 @@ function ControlView() {
   const onMidiCc = useCallback(
     (target: string, normalised: number) => {
       if (fireMidiTarget(target, normalised)) return
+      // v0.6 Phase 2: macro dials — "macro:0" … "macro:3".
+      if (target.startsWith('macro:')) {
+        const i = Number(target.slice('macro:'.length))
+        if (Number.isFinite(i) && i >= 0 && i <= 3) {
+          updateAnimation((a) => ({
+            ...a,
+            macros: a.macros.map((m, j) => (j === i ? { ...m, value: normalised } : m)),
+          }))
+        }
+        return
+      }
       // v0.5 mapping knobs: pull the selected corner live (warp),
       // or set the selected surface's beat-warp / wobble amounts.
       if (target === 'map:warp') {
@@ -698,7 +973,7 @@ function ControlView() {
         // Pedal ids are unique across decks — find which deck owns it.
         const deckIndex = decksRef.current.findIndex((d) =>
           d.pedals.some((p) => p.id === id),
-        ) as 0 | 1
+        )
         if (deckIndex < 0) return
         const pedal = decksRef.current[deckIndex].pedals.find((p) => p.id === id)
         if (!pedal) return
@@ -723,7 +998,7 @@ function ControlView() {
         setIsfValue(sid, name, min + normalised * (max - min))
       }
     },
-    [fireMidiTarget, setIsfValue, updateDeckPedal, setDeckPedalParam, updateMapping, selectedCorner],
+    [fireMidiTarget, setIsfValue, updateDeckPedal, setDeckPedalParam, updateMapping, selectedCorner, updateAnimation],
   )
 
   // Note-on fires the same scene/overlay targets at full value.
@@ -738,6 +1013,7 @@ function ControlView() {
   const [displays, setDisplays] = useState<DisplayInfo[]>([])
   const [outputDisplayId, setOutputDisplayId] = useState<number | ''>('')
   const [outputState, setOutputState] = useState<OutputState | null>(null)
+  const [output2State, setOutput2State] = useState<OutputState | null>(null)
   const [syphonOn, setSyphonOn] = useState(false)
   const [ndiStatus, setNdiStatus] = useState('')
   const [ndiOn, setNdiOn] = useState(false)
@@ -792,18 +1068,20 @@ function ControlView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // Resolve each deck's shader id to a loaded shader (or an error).
+  // Resolve each layer's shader id to a loaded shader (or an error).
   const activeA = useActiveShader(decks[0].shaderId, installed)
   const activeB = useActiveShader(decks[1].shaderId, installed)
-  const activeShaders = [activeA, activeB] as const
+  const activeC = useActiveShader(decks[2].shaderId, installed)
+  const activeD = useActiveShader(decks[3].shaderId, installed)
+  const activeShaders = [activeA, activeB, activeC, activeD] as const
   const activeShadersRef = useRef(activeShaders)
   activeShadersRef.current = activeShaders
   const tempoRef = useRef(tempo)
   tempoRef.current = tempo
 
-  // Seed ISF input defaults when a deck's shader first loads.
+  // Seed ISF input defaults when a layer's shader first loads.
   useEffect(() => {
-    for (const { active } of [activeA, activeB]) {
+    for (const { active } of [activeA, activeB, activeC, activeD]) {
       if (!active) continue
       setIsfValues((prev) => {
         if (prev[active.parsed.id]) return prev
@@ -817,9 +1095,11 @@ function ControlView() {
       })
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeA.active, activeB.active])
+  }, [activeA.active, activeB.active, activeC.active, activeD.active])
 
   const deckCanvasRefs = [
+    useRef<HTMLCanvasElement>(null),
+    useRef<HTMLCanvasElement>(null),
     useRef<HTMLCanvasElement>(null),
     useRef<HTMLCanvasElement>(null),
   ]
@@ -831,7 +1111,7 @@ function ControlView() {
   // (clip file, camera start/stop, play/pause).
   useEffect(() => {
     decks.forEach((deck, i) => {
-      void video.applyDeck(i as 0 | 1, deck)
+      void video.applyDeck(i, deck)
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [decks])
@@ -896,20 +1176,38 @@ function ControlView() {
   // to the output window every frame.
   useEffect(() => {
     const mixCanvas = mixCanvasRef.current
-    const deckCanvases = [deckCanvasRefs[0].current, deckCanvasRefs[1].current]
-    if (!mixCanvas || !deckCanvases[0] || !deckCanvases[1]) return
+    const deckCanvases = [
+      deckCanvasRefs[0].current,
+      deckCanvasRefs[1].current,
+      deckCanvasRefs[2].current,
+      deckCanvasRefs[3].current,
+    ]
+    if (!mixCanvas || !deckCanvases[0] || !deckCanvases[1] || !deckCanvases[2] || !deckCanvases[3]) return
     let mixRenderer: VisualRenderer
     let deckRenderers: VisualRenderer[]
+    let cueRenderer: VisualRenderer | null = null
     try {
       mixRenderer = new VisualRenderer(mixCanvas)
       deckRenderers = deckCanvases.map((c) => new VisualRenderer(c!))
+      // v0.6 Phase 2: cue monitor canvas (in the FX Lab view — it
+      // stays mounted but hidden, so the renderer can be created
+      // once here like the thumbnails).
+      if (cueCanvasRef.current) {
+        try {
+          cueRenderer = new VisualRenderer(cueCanvasRef.current)
+        } catch {
+          cueRenderer = null
+        }
+      }
     } catch (err) {
       console.error(err)
       return
     }
     let raf = 0
+    let frame = 0
     const tick = () => {
       raf = requestAnimationFrame(tick)
+      frame += 1
       const now = performance.now()
       const dt = Math.min(0.1, (now - lastTickRef.current) / 1000)
       lastTickRef.current = now
@@ -929,7 +1227,64 @@ function ControlView() {
       const t = tempoRef.current
       const aud: AudioLevels =
         t.source === 'tap' ? { ...compressed, beat: t.tapBeat(now) } : compressed
-      const p = paramsRef.current
+      const secondsPerBeat = t.bpm ? 60 / t.bpm : null
+      // v0.6 Phase 2 — clip transport: in/out, play modes, BeatLoopr.
+      decksRef.current.forEach((deck, i) => {
+        if (deck.kind !== 'clip') return
+        const done = video.tickTransport(i, deck, secondsPerBeat, dt)
+        if (done === 'once-done') updateDeckRef.current(i, { playing: false })
+      })
+      // v0.6 Phase 2 — palette cycles on the beat (rising edge).
+      const pal = paletteRef.current
+      if (pal.cycleOnBeat && pal.colours.length > 1) {
+        const beat = aud.beat
+        if (beat > 0.7 && paletteBeatRef.current <= 0.7) {
+          setPalette({ ...pal, current: (pal.current + 1) % pal.colours.length })
+        }
+        paletteBeatRef.current = beat
+      }
+      // v0.6 Phase 2 — per-frame animation / FFT / macro / clip
+      // position overrides (animation.ts). These override the base
+      // values for this frame only; the knobs never move.
+      const clipProgress: [number, number, number, number] = [0, 0, 0, 0]
+      decksRef.current.forEach((deck, i) => {
+        if (deck.kind !== 'clip') return
+        const d = video.videoDuration(i)
+        if (d > 0) clipProgress[i] = Math.min(1, video.videoTime(i) / d)
+      })
+      const baseNorm = (target: string): number => {
+        const range = resolveTarget(target, decksRef.current, installedRef.current)
+        if (!range) return 0
+        let value = 0
+        if (target.startsWith('param:')) {
+          value = paramsRef.current[target.slice('param:'.length) as ParamKey] ?? 0
+        } else if (target === 'crossfade') {
+          value = crossfadeRef.current
+        } else if (target.startsWith('layer:')) {
+          const i = Number(target.split(':')[1])
+          value = decksRef.current[i]?.opacity ?? 0
+        } else if (target.startsWith('pedal:')) {
+          const [, id, key] = target.split(':')
+          const pedal = decksRef.current.flatMap((d) => d.pedals).find((p) => p.id === id)
+          value = key === 'wet' ? (pedal?.wet ?? 0) : (pedal?.params[key] ?? 0)
+        } else if (target.startsWith('isf:')) {
+          const [, sid, name] = target.split(':')
+          const v = isfValuesRef.current[sid]?.[name]
+          value = typeof v === 'number' ? v : 0
+        }
+        return range.max === range.min ? 0 : Math.min(1, Math.max(0, (value - range.min) / (range.max - range.min)))
+      }
+      const overrides = computeFrameOverrides(
+        animationRef.current,
+        decksRef.current,
+        installedRef.current,
+        { time, secondsPerBeat, audio: aud, clipProgress, baseNorm },
+      )
+      // Palette drives hue (after animation — the palette wins).
+      if (pal.drivesHue && pal.colours.length > 0) {
+        overrides.params.hue = hexToHue(pal.colours[pal.current] ?? pal.colours[0])
+      }
+      const p: Params = { ...paramsRef.current, ...overrides.params }
       const eff: Params = {
         speed: p.speed,
         hue: (p.hue + aud.treble * 0.25) % 1,
@@ -937,20 +1292,54 @@ function ControlView() {
         brightness: Math.min(1.5, p.brightness * (0.55 + aud.level * 0.9)),
         strobe: p.strobe,
       }
+      const effCrossfade = overrides.crossfade ?? crossfadeRef.current
+      // Lyrics: the current line IS the overlay while enabled.
+      const lyr = lyricsRef.current
+      const effOverlay: OverlayState =
+        lyr.enabled && lyr.lines.length > 0
+          ? { ...overlayRef.current, text: lyr.lines[lyr.index] ?? '', visible: true }
+          : overlayRef.current
+      // v0.6: the mix renderer renders at canvas size, not UI size.
+      mixRenderer.setCanvasState(canvasRef.current)
+      // Step transitions + fire them when a layer's source changes.
+      decksRef.current.forEach((deck, i) => {
+        const sig = `${deck.kind}:${deck.shaderId}:${deck.generatorId}:${deck.clipPath ?? ''}`
+        if (sourceSigRef.current[i] && sourceSigRef.current[i] !== sig) triggerTransition(i)
+        sourceSigRef.current[i] = sig
+        transitionsRef.current[i] = stepTransition(
+          transitionsRef.current[i],
+          dt,
+          deck.transitionParams.duration,
+        )
+      })
       const deckInputs: DeckRenderInput[] = decksRef.current.map((deck, i) => {
-        const slot = i as 0 | 1
+        const slot = i
         const active = activeShadersRef.current[i]?.active ?? null
         const failed = active ? failedShaderRef.current.has(active.parsed.id) : false
+        // v0.6 Phase 2: per-frame animation overrides on pedals +
+        // ISF inputs (frame-only copies — the stored values never move).
+        const effPedals = deck.pedals.map((pd) => {
+          const ov = overrides.pedalParams[pd.id]
+          if (!ov) return pd
+          const { wet, ...knobs } = ov
+          return { ...pd, params: { ...pd.params, ...knobs }, wet: wet ?? pd.wet }
+        })
+        const effValues = active
+          ? { ...(isfValuesRef.current[active.parsed.id] ?? {}), ...(overrides.isfValues[active.parsed.id] ?? {}) }
+          : {}
         return {
           kind: deck.kind,
           shaderId: deck.shaderId,
           shader: deck.kind === 'shader' && active && !failed ? active.parsed : null,
-          values: active ? (isfValuesRef.current[active.parsed.id] ?? {}) : {},
+          generatorId: deck.generatorId,
+          genParams: deck.genParams,
+          renderScale: deck.renderScale,
+          values: effValues,
           params: eff,
           audio: aud,
           time,
-          video: deck.kind === 'shader' ? null : video.getVideo(slot),
-          pedals: deck.pedals,
+          video: deck.kind === 'shader' || deck.kind === 'generator' ? null : video.getVideo(slot),
+          pedals: effPedals,
         }
       })
       // Deck thumbnails (small canvases) + the mix preview.
@@ -963,12 +1352,12 @@ function ControlView() {
           if (input.shader) failedShaderRef.current.add(input.shaderId)
         }
       })
-      ;([0, 1] as const).forEach((i) => {
+      ;([0, 1, 2, 3] as const).forEach((i) => {
         try {
           mixRenderer.renderDeck(i, deckInputs[i])
         } catch (err) {
           // ISF compile failure: fall back to built-in, never black-screen.
-          console.error(`Deck ${i} render failed, falling back to built-in:`, err)
+          console.error(`Layer ${i} render failed, falling back to built-in:`, err)
           if (deckInputs[i].shader) failedShaderRef.current.add(deckInputs[i].shaderId)
           try {
             mixRenderer.renderDeck(i, { ...deckInputs[i], shader: null })
@@ -977,34 +1366,71 @@ function ControlView() {
           }
         }
       })
-      // v0.5 mapping: mix into the mapping texture, then draw each
-      // surface warped (same path as the output window, below).
+      // v0.6 composite: 4 layers with blend modes + transitions.
+      const spec = buildComposite(decksRef.current, transitionsRef.current, effCrossfade, overrides)
+      // v0.5 mapping: composite into the mapping texture, then draw
+      // each surface warped (same path as the output window, below).
       const mapEff = mappingRef.current.enabled
         ? effectiveMapping(mappingRef.current, time, aud.beat)
         : null
+      mixRenderer.renderCompositeToTexture(spec.xfade, spec.layers)
+      // v0.6 Phase 2: master chain over the whole composite.
+      mixRenderer.applyMasterPedals(masterPedalsRef.current, aud, time)
       if (mapEff && mapEff.surfaces.length > 0) {
-        mixRenderer.renderMixToTexture(
-          crossfadeRef.current,
-          decksRef.current[0].opacity,
-          decksRef.current[1].opacity,
-        )
         mixRenderer.presentMapped(mapEff.surfaces, mapEff.testPattern)
       } else {
-        mixRenderer.presentMix(
-          crossfadeRef.current,
-          decksRef.current[0].opacity,
-          decksRef.current[1].opacity,
+        mixRenderer.presentFit()
+      }
+      // v0.6 Phase 2 — cue monitor: the cued layer solo, NOT on
+      // output (DJ headphone-cueing for video). The mix preview
+      // above keeps showing the mix.
+      if (cueRenderer && cueLayerRef.current !== null) {
+        const ci = cueLayerRef.current
+        try {
+          cueRenderer.renderDeck(0, deckInputs[ci])
+          cueRenderer.presentMix(0, 1, 0)
+        } catch {
+          /* cue render failed — the mix is unaffected */
+        }
+      }
+      // v0.6 Phase 2 — eyedropper: read the pixel under the click
+      // (same JS task as the present, so the buffer is still live).
+      if (eyedropRef.current) {
+        const req = eyedropRef.current
+        eyedropRef.current = null
+        const rgb = mixRenderer.readScreenPixel(req.x, req.y)
+        if (rgb) {
+          const pal2 = paletteRef.current
+          const colours = [...pal2.colours]
+          colours[pal2.current] = paletteRgbToHex(rgb[0], rgb[1], rgb[2])
+          setPalette({ ...pal2, colours })
+        }
+      }
+      // Clip durations + playhead for the tape counters (~2 Hz).
+      if (frame % 30 === 0) {
+        const d = [0, 1, 2, 3].map((i) => video.videoDuration(i)) as [number, number, number, number]
+        setClipDurations((prev) =>
+          prev[0] === d[0] && prev[1] === d[1] && prev[2] === d[2] && prev[3] === d[3] ? prev : d,
+        )
+        const tt = [0, 1, 2, 3].map((i) => video.videoTime(i)) as [number, number, number, number]
+        setClipTimes((prev) =>
+          prev.every((v, i) => Math.abs(v - tt[i]) < 0.05) ? prev : tt,
         )
       }
 
       // Relay to the output window (shader source only when it changes
-      // — the output window caches it by shaderId).
-      const deckStates: [DeckState, DeckState] = decksRef.current.map((deck, i) => {
+      // — the output window caches it by shaderId). Animated values
+      // are relayed too, so the output shows the same animation as
+      // the preview (overrides are frame-only — the stored decks
+      // keep their base values).
+      const deckStates: [DeckState, DeckState, DeckState, DeckState] = decksRef.current.map((deck, i) => {
         const active = activeShadersRef.current[i]?.active ?? null
         const failed = active ? failedShaderRef.current.has(active.parsed.id) : false
         const state: DeckState = {
           ...deck,
-          isfValues: active ? (isfValuesRef.current[active.parsed.id] ?? {}) : {},
+          opacity: overrides.layerOpacity ? overrides.layerOpacity[i] : deck.opacity,
+          pedals: deckInputs[i].pedals,
+          isfValues: active ? deckInputs[i].values : {},
         }
         if (deck.kind === 'shader' && active && !failed) {
           if (lastSentShaderRef.current[i] !== active.parsed.id) {
@@ -1016,7 +1442,7 @@ function ControlView() {
           lastSentShaderRef.current[i] = 'builtin'
         }
         return state
-      }) as [DeckState, DeckState]
+      }) as [DeckState, DeckState, DeckState, DeckState]
       const state: VisualState = {
         params: eff,
         audio: aud,
@@ -1025,11 +1451,14 @@ function ControlView() {
         isfValues: deckStates[0].isfValues,
         pedals: decksRef.current[0].pedals,
         decks: deckStates,
-        crossfade: crossfadeRef.current,
-        overlay: overlayRef.current,
+        crossfade: effCrossfade,
+        overlay: effOverlay,
         mapping: mappingRef.current,
-        videoTimes: [video.videoTime(0), video.videoTime(1)],
-        videoPlaying: [decksRef.current[0].playing, decksRef.current[1].playing],
+        canvas: canvasRef.current,
+        masterPedals: masterPedalsRef.current,
+        transitions: transitionsRef.current.map((t) => ({ ...t })),
+        videoTimes: [video.videoTime(0), video.videoTime(1), video.videoTime(2), video.videoTime(3)],
+        videoPlaying: [decksRef.current[0].playing, decksRef.current[1].playing, decksRef.current[2].playing, decksRef.current[3].playing],
       }
       window.btvj?.sendVisualState(state)
     }
@@ -1052,6 +1481,26 @@ function ControlView() {
     const btvj = window.btvj
     if (!hasBridge || !btvj) return
     setOutputState(await btvj.toggleOutputFullscreen())
+  }
+
+  // v0.6 second output: a real second window at canvas size, fed the
+  // same VisualState as the main output (see main.ts). Phase 2 adds
+  // the display picker — the window opens on the chosen display.
+  const showOutput2 = async () => {
+    const btvj = window.btvj
+    if (!hasBridge || !btvj) return
+    setOutput2State(
+      await btvj.showOutput2({
+        width: canvasRef.current.width,
+        height: canvasRef.current.height,
+        displayId: output2DisplayId === '' ? undefined : output2DisplayId,
+      }),
+    )
+  }
+  const hideOutput2 = async () => {
+    const btvj = window.btvj
+    if (!hasBridge || !btvj) return
+    setOutput2State(await btvj.hideOutput2())
   }
 
   const toggleSyphon = async (on: boolean) => {
@@ -1133,7 +1582,7 @@ function ControlView() {
       const id = file.replace(/\.fs$/i, '')
       // Any deck using this shader falls back to built-in.
       decksRef.current.forEach((deck, i) => {
-        if (deck.shaderId === id) updateDeck(i as 0 | 1, { shaderId: 'builtin' })
+        if (deck.shaderId === id) updateDeck(i, { shaderId: 'builtin' })
       })
       await refreshInstalled()
     } catch (err) {
@@ -1146,10 +1595,11 @@ function ControlView() {
   // Pick a video clip for a deck: Electron file dialog, or a file
   // input in a plain browser tab (object URL — control window only).
   const pickClip = useCallback(
-    async (deckIndex: 0 | 1) => {
+    async (deckIndex: number) => {
       if (hasBridge && window.btvj) {
         const picked = await window.btvj.pickVideoFile()
         if (!picked) return
+        pushUndo()
         updateDeck(deckIndex, {
           kind: 'clip',
           clipPath: picked.path,
@@ -1174,7 +1624,7 @@ function ControlView() {
       }
       input.click()
     },
-    [updateDeck],
+    [updateDeck, pushUndo],
   )
 
   const installedIds = new Set(installed.map((m) => m.id))
@@ -1194,9 +1644,65 @@ function ControlView() {
 
   const meter = audio.meter
   const micOn = audio.micStatus === 'on'
-  const [libraryDeck, setLibraryDeck] = useState<0 | 1>(0)
+  const [libraryDeck, setLibraryDeck] = useState<number>(0)
+  // v0.6 Phase 2: the lyric line IS the overlay while enabled.
+  const displayOverlay: OverlayState =
+    lyrics.enabled && lyrics.lines.length > 0
+      ? { ...overlay, text: lyrics.lines[lyrics.index] ?? '', visible: true }
+      : overlay
   // Tap beat shown on the meter when the tap clock is on.
   const beatShown = tempo.source === 'tap' ? tempo.tapBeat(performance.now()) : meter.beat
+
+  // v0.6 Phase 2: Ctrl+Z undo (and the Undo button in the header).
+  // Ignored while typing in a field.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA')
+      ) {
+        return
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault()
+        doUndo()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [doUndo])
+
+  // v0.6 Phase 2: lyrics auto-advance (one line per N seconds).
+  useEffect(() => {
+    if (!lyrics.enabled || lyrics.autoAdvanceSec <= 0 || lyrics.lines.length === 0) return
+    const id = window.setInterval(() => {
+      const l = lyricsRef.current
+      if (!l.enabled || l.autoAdvanceSec <= 0 || l.lines.length === 0) return
+      setLyrics({ ...l, index: (l.index + 1) % l.lines.length })
+    }, lyrics.autoAdvanceSec * 1000)
+    return () => window.clearInterval(id)
+  }, [lyrics.enabled, lyrics.autoAdvanceSec, lyrics.lines.length, setLyrics])
+
+  // v0.6 Phase 2: lyrics live reload — re-read the file every 2s
+  // while on (Electron path only; no fs watcher is wired, the
+  // renderer polls). Keeps the current line when it still exists.
+  useEffect(() => {
+    if (!lyrics.liveReload || !lyrics.filePath || !hasBridge || !window.btvj) return
+    const id = window.setInterval(() => {
+      const l = lyricsRef.current
+      if (!l.filePath || !window.btvj) return
+      void window.btvj.readTextFile(l.filePath).then((content) => {
+        const lines = parseLyrics(content, l.fileName ?? 'lyrics.txt')
+        const cur = l.lines[l.index]
+        const nextIdx = cur ? Math.max(0, lines.indexOf(cur)) : 0
+        if (lines.join('\n') !== l.lines.join('\n')) {
+          setLyrics({ ...l, lines, index: nextIdx })
+        }
+      }).catch(() => undefined)
+    }, 2000)
+    return () => window.clearInterval(id)
+  }, [lyrics.liveReload, lyrics.filePath, setLyrics])
 
   // v0.4 Settings: media device lists (audio in via audio.ts,
   // camera here — labels appear once permission is granted).
@@ -1229,11 +1735,241 @@ function ControlView() {
     // Takes effect the next time a camera deck starts (see Settings).
   }, [])
 
+  // --- v0.6 Phase 2: FX Lab state + handlers ---
+  const libPreviewCanvasRef = useRef<HTMLCanvasElement>(null)
+  const [libPreviewStatus, setLibPreviewStatus] = useState('')
+  const [presetName, setPresetName] = useState('')
+  const [presetSaveLayer, setPresetSaveLayer] = useState<number>(0)
+  const [presetFireLayer, setPresetFireLayer] = useState<number>(0)
+  const [masterAddType, setMasterAddType] = useState<PedalType>('vhs')
+  const [animTarget, setAnimTarget] = useState('param:hue')
+  const [fftBand, setFftBand] = useState<'bass' | 'mid' | 'treble' | 'level'>('bass')
+  const [fftTarget, setFftTarget] = useState('param:hue')
+  const [clipLinkLayer, setClipLinkLayer] = useState(0)
+  const [clipLinkTarget, setClipLinkTarget] = useState('param:hue')
+  const [macroLinkMacro, setMacroLinkMacro] = useState(0)
+  const [macroLinkTarget, setMacroLinkTarget] = useState('param:speed')
+
+  const loadLyricsFile = useCallback(async () => {
+    if (hasBridge && window.btvj) {
+      const picked = await window.btvj.pickTextFile()
+      if (!picked) return
+      const lines = parseLyrics(picked.content, picked.name)
+      setLyrics({
+        lines, index: 0, fileName: picked.name, filePath: picked.path,
+        autoAdvanceSec: lyricsRef.current.autoAdvanceSec,
+        enabled: lines.length > 0, liveReload: false,
+      })
+      return
+    }
+    const input = document.createElement('input')
+    input.type = 'file'
+    input.accept = '.txt,.srt,text/plain'
+    input.onchange = async () => {
+      const file = input.files?.[0]
+      if (!file) return
+      const lines = parseLyrics(await file.text(), file.name)
+      setLyrics({
+        lines, index: 0, fileName: file.name, filePath: null,
+        autoAdvanceSec: lyricsRef.current.autoAdvanceSec,
+        enabled: lines.length > 0, liveReload: false,
+      })
+    }
+    input.click()
+  }, [setLyrics])
+
+  const reloadLyrics = useCallback(async () => {
+    const l = lyricsRef.current
+    if (!l.filePath || !hasBridge || !window.btvj) return
+    try {
+      const content = await window.btvj.readTextFile(l.filePath)
+      const lines = parseLyrics(content, l.fileName ?? 'lyrics.txt')
+      const cur = l.lines[l.index]
+      setLyrics({ ...l, lines, index: cur ? Math.max(0, lines.indexOf(cur)) : 0 })
+    } catch {
+      /* keep the old lines */
+    }
+  }, [setLyrics])
+
+  const checkClips = useCallback(async () => {
+    const status: Record<number, 'ok' | 'missing' | 'unknown'> = {}
+    for (let i = 0; i < 4; i++) {
+      const d = decksRef.current[i]
+      if (d.kind !== 'clip' || !d.clipPath) continue
+      if (d.clipPath.startsWith('blob:')) {
+        status[i] = 'ok'
+        continue
+      }
+      if (hasBridge && window.btvj) {
+        try {
+          status[i] = (await window.btvj.checkFile(d.clipPath)) ? 'ok' : 'missing'
+        } catch {
+          status[i] = 'unknown'
+        }
+      } else {
+        status[i] = 'unknown'
+      }
+    }
+    setClipStatus(status)
+  }, [])
+
+  const relinkClip = useCallback(
+    async (deckIndex: number) => {
+      if (hasBridge && window.btvj) {
+        const picked = await window.btvj.pickVideoFile()
+        if (!picked) return
+        updateDeck(deckIndex, {
+          kind: 'clip',
+          clipPath: picked.path,
+          clipName: picked.name,
+          playing: true,
+        })
+        setClipStatus((prev) => ({ ...prev, [deckIndex]: 'ok' }))
+        return
+      }
+      const input = document.createElement('input')
+      input.type = 'file'
+      input.accept = 'video/*'
+      input.onchange = () => {
+        const file = input.files?.[0]
+        if (!file) return
+        updateDeck(deckIndex, {
+          kind: 'clip',
+          clipPath: URL.createObjectURL(file),
+          clipName: file.name,
+          playing: true,
+        })
+        setClipStatus((prev) => ({ ...prev, [deckIndex]: 'ok' }))
+      }
+      input.click()
+    },
+    [updateDeck],
+  )
+
+  const runConvert = useCallback(async (deckIndex: number) => {
+    const d = decksRef.current[deckIndex]
+    if (d.kind !== 'clip' || !d.clipPath) return
+    if (!converterSupported()) {
+      setConvertState({ layer: deckIndex, progress: 0, status: 'Converter not available in this window.' })
+      return
+    }
+    const ctrl = new AbortController()
+    convertAbortRef.current = ctrl
+    setConvertState({ layer: deckIndex, progress: 0, status: 'Converting — real time, video only…' })
+    const res = await convertClipToWebm(filePathToUrl(d.clipPath), (p) => {
+      setConvertState({
+        layer: deckIndex,
+        progress: p.progress,
+        status: `Converting… ${Math.round(p.progress * 100)}% (${Math.round(p.elapsedSec)}s)`,
+      })
+    }, ctrl.signal)
+    convertAbortRef.current = null
+    if (!res.ok) {
+      setConvertState({ layer: deckIndex, progress: 0, status: `Convert failed: ${res.reason}` })
+      return
+    }
+    const base = (d.clipName ?? 'clip').replace(/\.[^.]+$/, '')
+    const filename = `${base}-btvj.webm`
+    if (hasBridge && window.btvj) {
+      const saved = await window.btvj.saveRecording(filename, await res.blob.arrayBuffer())
+      setConvertState({
+        layer: deckIndex,
+        progress: 1,
+        status: saved.saved ? `Saved: ${saved.path ?? filename}` : 'Save cancelled.',
+      })
+    } else {
+      const url = URL.createObjectURL(res.blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = filename
+      a.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000)
+      setConvertState({ layer: deckIndex, progress: 1, status: `Downloaded ${filename}` })
+    }
+  }, [])
+
+  const firePreset = useCallback(
+    (preset: PedalPreset, layer: number) => {
+      pushUndo()
+      updateDeck(layer, { pedals: cloneChainForFire(preset.pedals) })
+    },
+    [pushUndo, updateDeck],
+  )
+
+  const savePreset = useCallback(() => {
+    const d = decksRef.current[presetSaveLayer]
+    if (!d || d.pedals.length === 0) return
+    const preset: PedalPreset = {
+      id: newPresetId(),
+      name: presetName.trim() || `Preset ${pedalPresets.length + 1}`,
+      pedals: JSON.parse(JSON.stringify(d.pedals)) as PedalInstance[],
+      created: Date.now(),
+    }
+    setPedalPresets([...pedalPresets, preset])
+    setPresetName('')
+  }, [presetSaveLayer, presetName, pedalPresets, setPedalPresets])
+
+  // Library browser preview: render the selected INSTALLED shader
+  // into a small canvas, on selection only (316 thumbnails would
+  // melt the GPU; the catalog has no thumbnail URLs anyway).
+  useEffect(() => {
+    if (!libPreviewId) return
+    const canvas = libPreviewCanvasRef.current
+    if (!canvas) return
+    let cancelled = false
+    let raf = 0
+    const run = async () => {
+      if (!hasBridge || !window.btvj) {
+        setLibPreviewStatus('Preview needs the Electron app.')
+        return
+      }
+      try {
+        const meta = installedRef.current.find((m) => m.id === libPreviewId)
+        if (!meta) {
+          setLibPreviewStatus('Shader not installed — install it first to preview.')
+          return
+        }
+        const { source } = await window.btvj.shadersLoad(meta.file)
+        const parsed = parseIsf(source, meta.file)
+        if (!parsed.ok) {
+          setLibPreviewStatus(`Preview failed: ${parsed.error}`)
+          return
+        }
+        const renderer = new VisualRenderer(canvas)
+        const start = performance.now()
+        const loop = () => {
+          if (cancelled) return
+          raf = requestAnimationFrame(loop)
+          const time = (performance.now() - start) / 1000
+          try {
+            renderer.renderIsf(
+              parsed.shader,
+              isfValuesRef.current[parsed.shader.id] ?? {},
+              audio.levelsRef.current,
+              time,
+            )
+          } catch {
+            /* keep the last frame */
+          }
+        }
+        raf = requestAnimationFrame(loop)
+        setLibPreviewStatus('')
+      } catch (err) {
+        setLibPreviewStatus(`Preview failed: ${err instanceof Error ? err.message : err}`)
+      }
+    }
+    void run()
+    return () => {
+      cancelled = true
+      cancelAnimationFrame(raf)
+    }
+  }, [libPreviewId, installed])
+
   return (
     <div className="app">
       <header className="deck-header">
         <div className="tape-slot" aria-hidden><span className="tape-label">BTVJ • VHS</span></div>
-        <h1>BTVJ <span className="version">v0.5.0</span></h1>
+        <h1>BTVJ <span className="version">v0.6.0</span></h1>
         <span className="hint">
           {hasBridge ? 'Electron' : 'Browser preview — output window, MIDI + mic still work, NDI needs the app'}
         </span>
@@ -1261,9 +1997,22 @@ function ControlView() {
           </button>
         )}
         {view === 'performance' ? (
-          <button className="settings-button" onClick={() => setView('settings')}>
-            ⚙ Settings
-          </button>
+          <>
+            <button
+              className="settings-button"
+              onClick={doUndo}
+              disabled={undoSize === 0}
+              title="Undo the last scene fire / pedal / deck / mapping change (Ctrl+Z)"
+            >
+              ↩ Undo{undoSize > 0 ? ` (${undoSize})` : ''}
+            </button>
+            <button className="settings-button" onClick={() => setView('lab')}>
+              🎛 FX Lab
+            </button>
+            <button className="settings-button" onClick={() => setView('settings')}>
+              ⚙ Settings
+            </button>
+          </>
         ) : (
           <button className="settings-button" onClick={() => setView('performance')}>
             ← Back to performance
@@ -1271,17 +2020,38 @@ function ControlView() {
         )}
       </header>
 
-      <main className={view === 'settings' ? 'performance-main view-hidden' : 'performance-main'}>
+      <main className={view === 'performance' ? 'performance-main' : 'performance-main view-hidden'}>
         <section className="panel preview-panel">
           <h2>Preview — Mix</h2>
-          <div className="preview-deck">
+          <p className="canvas-readout">
+            Canvas {canvasState.width} × {canvasState.height}
+            {' · '}{FIT_MODE_LABELS[canvasState.fitMode].split(' — ')[0]}
+            {' · '}render {canvasState.renderScale === 1 ? 'full' : `${canvasState.renderScale}×`} res
+            {canvasWarning(canvasState) ? ' · ⚠ GPU warning — see Settings → Canvas' : ''}
+          </p>
+          <div
+            className="preview-deck"
+            style={{ aspectRatio: `${canvasState.width} / ${canvasState.height}` }}
+            onClick={(e) => {
+              // v0.6 Phase 2 eyedropper: click the preview (while the
+              // dropper is armed) to pick a colour off the picture.
+              if (!eyedropArmed) return
+              const rect = (e.currentTarget as HTMLDivElement).getBoundingClientRect()
+              eyedropRef.current = {
+                x: (e.clientX - rect.left) / rect.width,
+                y: (e.clientY - rect.top) / rect.height,
+              }
+              setEyedropArmed(false)
+            }}
+            title={eyedropArmed ? 'Eyedropper armed — click the picture to pick a colour' : undefined}
+          >
             <canvas ref={mixCanvasRef} className="preview-canvas" />
             <div className="osd">
               <span className="osd-play">▶ PLAY</span>
               <span className="osd-mode">SP</span>
               <TapeCounter />
             </div>
-            <OverlayView overlay={overlay} />
+            <OverlayView overlay={displayOverlay} />
             <div className="scanlines" aria-hidden />
             {mapMode && (
               <MapWireframe
@@ -1316,14 +2086,16 @@ function ControlView() {
             )}
           </div>
           <div className="deck-thumbs">
-            <div className="deck-thumb">
-              <span className="deck-thumb-label">DECK A</span>
-              <canvas ref={deckCanvasRefs[0]} className="deck-thumb-canvas" />
-            </div>
-            <div className="deck-thumb">
-              <span className="deck-thumb-label">DECK B</span>
-              <canvas ref={deckCanvasRefs[1]} className="deck-thumb-canvas" />
-            </div>
+            {([0, 1, 2, 3] as const).map((i) => (
+              <div className="deck-thumb" key={i}>
+                <span className="deck-thumb-label">
+                  LAYER {LAYER_LABELS[i]}
+                  {decks[i].solo ? ' · SOLO' : ''}
+                  {decks[i].bypassed ? ' · BYPASS' : ''}
+                </span>
+                <canvas ref={deckCanvasRefs[i]} className="deck-thumb-canvas" />
+              </div>
+            ))}
             <div className="crossfader">
               <label>Crossfader</label>
               <input
@@ -1526,16 +2298,18 @@ function ControlView() {
         </section>
 
         <section className="panel decks-panel">
-          <h2>Decks — A / B</h2>
+          <h2>Layers — A / B / C / D</h2>
           <p className="note">
-            Two decks, one mix. Each deck is a shader, a video clip, or
-            a live camera, with its own pedal chain. The crossfader in
-            the Preview panel blends them (0 = A only, 1 = B only).
-            Clips and camera run through the deck&apos;s pedals exactly
+            Four layers, one composite. Each layer is a shader, a
+            generator, a video clip, or a live camera, with its own
+            pedal chain, blend mode, solo / bypass and transition. A
+            and B keep the crossfader in the Preview panel (0 = A only,
+            1 = B only); C and D overlay on top. Clips, camera and
+            generators run through the layer&apos;s pedals exactly
             like a shader does.
           </p>
           <div className="decks-grid">
-            {([0, 1] as const).map((i) => (
+            {([0, 1, 2, 3] as const).map((i) => (
               <DeckCard
                 key={i}
                 index={i}
@@ -1548,18 +2322,49 @@ function ControlView() {
                 camStatus={video.camStatus[i]}
                 camError={video.camError[i]}
                 clipError={video.clipError[i]}
-                onShader={(id) => setDeckShader(i, id)}
-                onKind={(kind) => updateDeck(i, { kind })}
+                onShader={(id) => { pushUndo(); setDeckShader(i, id) }}
+                onKind={(kind) => { pushUndo(); updateDeck(i, { kind }) }}
+                onGenerator={(id) => { pushUndo(); updateDeck(i, { generatorId: id, kind: 'generator' }) }}
+                onGenParam={(key, v) => updateDeck(i, { genParams: { ...decks[i].genParams, [key]: v } })}
+                onBlend={(blend) => updateDeck(i, { blend })}
+                onSolo={(solo) => updateDeck(i, { solo })}
+                onBypass={(bypassed) => updateDeck(i, { bypassed })}
+                onRenderScale={(rs) => updateDeck(i, { renderScale: rs })}
+                onTransition={(t) => updateDeck(i, { transition: t })}
+                onTransitionParam={(key, v) => updateDeck(i, { transitionParams: { ...decks[i].transitionParams, [key]: v } })}
+                onFireTransition={() => triggerTransition(i)}
                 onOpacity={(v) => updateDeck(i, { opacity: v })}
                 onPlaying={(playing) => updateDeck(i, { playing })}
                 onPickClip={() => void pickClip(i)}
+                cueActive={cueLayer === i}
+                onToggleCue={() => setCueLayer(cueLayer === i ? null : i)}
+                onCueJump={(t) => video.jumpToTime(i, t)}
+                onAddCue={() => {
+                  const d = decksRef.current[i]
+                  updateDeck(i, {
+                    cuePoints: [
+                      ...d.cuePoints,
+                      { id: newCuePointId(), name: `Cue ${d.cuePoints.length + 1}`, time: video.videoTime(i) },
+                    ],
+                  })
+                }}
+                onRemoveCue={(id) => updateDeck(i, { cuePoints: decks[i].cuePoints.filter((c) => c.id !== id) })}
+                onSetIn={() => updateDeck(i, { inPoint: video.videoTime(i) })}
+                onSetOut={() => updateDeck(i, { outPoint: video.videoTime(i) })}
+                onClearTrim={() => updateDeck(i, { inPoint: null, outPoint: null })}
+                onPlayMode={(mode) => updateDeck(i, { playMode: mode })}
+                onBeatLoop={(beats) => updateDeck(i, { beatLoop: beats })}
+                onRandomJump={() => video.jumpRandom(i, decksRef.current[i])}
+                duration={clipDurations[i]}
+                currentTime={clipTimes[i]}
                 onIsfValue={(name, v) => {
                   const active = activeShaders[i].active
                   if (active) setIsfValue(active.parsed.id, name, v)
                 }}
                 onUninstall={(file) => void uninstallShader(file)}
                 onAddPedal={(type) => {
-                  const next = [...decksRef.current] as [DeckConfig, DeckConfig]
+                  pushUndo()
+                  const next = [...decksRef.current] as [DeckConfig, DeckConfig, DeckConfig, DeckConfig]
                   next[i] = {
                     ...next[i],
                     pedals: [...next[i].pedals, newPedal(type)],
@@ -1570,7 +2375,8 @@ function ControlView() {
                 onWetPedal={(id, wet) => updateDeckPedal(i, id, { wet })}
                 onPedalParam={(id, key, value) => setDeckPedalParam(i, id, key, value)}
                 onMovePedal={(id, dir) => {
-                  const next = [...decksRef.current] as [DeckConfig, DeckConfig]
+                  pushUndo()
+                  const next = [...decksRef.current] as [DeckConfig, DeckConfig, DeckConfig, DeckConfig]
                   const arr = [...next[i].pedals]
                   const idx = arr.findIndex((p) => p.id === id)
                   const j = idx + dir
@@ -1580,7 +2386,8 @@ function ControlView() {
                   persistDecks(next)
                 }}
                 onRemovePedal={(id) => {
-                  const next = [...decksRef.current] as [DeckConfig, DeckConfig]
+                  pushUndo()
+                  const next = [...decksRef.current] as [DeckConfig, DeckConfig, DeckConfig, DeckConfig]
                   next[i] = {
                     ...next[i],
                     pedals: next[i].pedals.filter((p) => p.id !== id),
@@ -1664,13 +2471,12 @@ function ControlView() {
                     <span className="scene-index">{idx + 1}</span>
                     <strong className="scene-name">{scene.name}</strong>
                     <span className="scene-meta">
-                      {scene.decks[0].kind === 'shader'
-                        ? scene.decks[0].shaderId
-                        : scene.decks[0].kind}{' '}
-                      /{' '}
-                      {scene.decks[1].kind === 'shader'
-                        ? scene.decks[1].shaderId
-                        : scene.decks[1].kind}
+                      {scene.decks.map((d, di) => (
+                        <span key={di}>
+                          {di > 0 ? ' / ' : ''}
+                          {d.kind === 'shader' ? d.shaderId : d.kind === 'generator' ? d.generatorId : d.kind}
+                        </span>
+                      ))}
                       {' '}· fader {scene.crossfade.toFixed(2)}
                     </span>
                     <button onClick={() => fireScene(scene)}>Fire</button>
@@ -1870,6 +2676,132 @@ function ControlView() {
             </span>
           </div>
         </section>
+        <section className="panel canvas-panel">
+          <h2>Canvas — LED walls &amp; odd sizes</h2>
+          <p className="note">
+            The canvas is the size the mix is rendered at — separate from
+            the control UI (stays 1920×1080-first) and from the physical
+            output raster. Pick a preset or type a custom size. The
+            preview letterboxes to the canvas aspect and shows the size,
+            so what you see is what the wall sees.
+          </p>
+          <div className="row">
+            <select
+              value={canvasState.preset}
+              onChange={(e) => {
+                const preset = CANVAS_PRESETS.find((x) => x.id === e.target.value)
+                if (!preset) return
+                if (preset.id === 'custom') {
+                  setCanvas({ ...canvasState, preset: 'custom' })
+                  return
+                }
+                setCanvas({ ...canvasState, preset: preset.id, width: preset.width, height: preset.height })
+              }}
+              aria-label="Canvas preset"
+            >
+              {CANVAS_PRESETS.map((preset) => (
+                <option key={preset.id} value={preset.id}>{preset.label}</option>
+              ))}
+            </select>
+            <label>
+              W{' '}
+              <input
+                type="number" min={64} max={8192} step={1} value={canvasState.width}
+                onChange={(e) => setCanvas({ ...canvasState, preset: 'custom', width: Math.max(64, Number(e.target.value) || 64) })}
+                aria-label="Canvas width in pixels"
+              />
+            </label>
+            <label>
+              H{' '}
+              <input
+                type="number" min={64} max={8192} step={1} value={canvasState.height}
+                onChange={(e) => setCanvas({ ...canvasState, preset: 'custom', height: Math.max(64, Number(e.target.value) || 64) })}
+                aria-label="Canvas height in pixels"
+              />
+            </label>
+            <span className="status">
+              {canvasState.width} × {canvasState.height}
+              {' · '}aspect {(canvasState.width / canvasState.height).toFixed(2)}:1
+              {' · '}~{((canvasState.width * canvasState.height) / 1_000_000).toFixed(1)} MP
+            </span>
+          </div>
+          {canvasWarning(canvasState) && (
+            <p className="error">⚠ {canvasWarning(canvasState)}</p>
+          )}
+          <div className="param-row">
+            <label>Fit mode</label>
+            <select
+              value={canvasState.fitMode}
+              onChange={(e) => setCanvas({ ...canvasState, fitMode: e.target.value as FitMode })}
+              aria-label="Fit mode"
+            >
+              {(Object.keys(FIT_MODE_LABELS) as FitMode[]).map((m) => (
+                <option key={m} value={m}>{FIT_MODE_LABELS[m]}</option>
+              ))}
+            </select>
+            <span className="status">
+              {canvasState.fitMode === 'stretch'
+                ? '⚠ Stretch distorts — circles become pancakes. Use Fit or 1:1 crop for LED walls.'
+                : canvasState.fitMode === 'crop'
+                  ? 'The canvas is placed 1:1 at the top-left of the output raster; the LED sending card crops the rest.'
+                  : 'Default is Fit — the whole canvas stays visible, letterboxed.'}
+            </span>
+          </div>
+          <div className="param-row">
+            <label>Layer render res</label>
+            <select
+              value={canvasState.renderScale}
+              onChange={(e) => {
+                const rs = Number(e.target.value) as 0.5 | 0.75 | 1
+                setCanvas({ ...canvasState, renderScale: rs })
+                // Applies to every layer right now (per-layer override
+                // lives on each Layer card).
+                const next = [...decksRef.current] as [DeckConfig, DeckConfig, DeckConfig, DeckConfig]
+                for (let i = 0; i < 4; i++) next[i] = { ...next[i], renderScale: rs }
+                persistDecks(next)
+              }}
+              aria-label="Global layer render resolution"
+            >
+              <option value={1}>Full — every layer at canvas size</option>
+              <option value={0.75}>¾ — layers render at ¾ size</option>
+              <option value={0.5}>½ — layers render at ½ size (saves GPU)</option>
+            </select>
+            <span className="status">Sets every layer&apos;s render res now; per-layer override lives on each Layer card.</span>
+          </div>
+          <p className="note">
+            BTVJ cannot create a display mode — like Resolume, the physical
+            raster is whatever the OS/GPU reports. A true 1366×336 display
+            needs a custom resolution in the GPU control panel, or the LED
+            processor&apos;s crop (use the 1:1 top-left crop fit mode). The
+            second output below opens a window at exactly the canvas size.
+          </p>
+          <div className="row">
+            <label className="status">
+              Second output display{' '}
+              <select
+                value={output2DisplayId}
+                onChange={(e) => setOutput2DisplayId(e.target.value === '' ? '' : Number(e.target.value))}
+                aria-label="Second output display"
+              >
+                <option value="">Default display</option>
+                {displays.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.label} — {d.bounds.width}×{d.bounds.height}
+                    {d.primary ? ' (primary)' : ' (external)'}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button onClick={() => void showOutput2()}>▶ Show second output (windowed, {canvasState.width}×{canvasState.height})</button>
+            <button onClick={() => void hideOutput2()}>■ Hide second output</button>
+            <span className="status">
+              Second output: {output2State ? (output2State.visible ? 'visible' : 'hidden') : '—'}
+              {' · '}Actual output raster: {outputState ? `${outputState.displayCount} display(s)` : '—'}
+              {displays.map((d) => ` ${d.label} ${d.bounds.width}×${d.bounds.height}`).join('')}
+            </span>
+          </div>
+        </section>
+
         <section className="panel library-panel">
           <h2>Shader Library — Ghost Arcade</h2>
           <p className="note">
@@ -1925,6 +2857,24 @@ function ControlView() {
             </p>
           )}
           {libStatus && <p className="status">{libStatus}</p>}
+          <h3>Browser preview</h3>
+          <p className="note">
+            Click 👁 Preview on an installed shader to audition it here
+            before it hits a layer — rendered on selection only (316
+            live thumbnails would melt the GPU, and the catalog has no
+            thumbnail URLs).
+          </p>
+          <div className="cue-deck">
+            <canvas ref={libPreviewCanvasRef} className="cue-canvas" />
+            {libPreviewStatus && <p className="status">{libPreviewStatus}</p>}
+            {libPreviewId && !libPreviewStatus && (
+              <p className="status">
+                Previewing {installed.find((m) => m.id === libPreviewId)?.name ?? libPreviewId}
+                {' — '}this is a preview only; load it into a deck to use it live.
+              </p>
+            )}
+            {!libPreviewId && <p className="note">Nothing previewing yet.</p>}
+          </div>
           <div className="library-list">
             {catalogStatus === 'ok' && visibleCatalog.length === 0 && (
               <p className="note">No shaders match that search.</p>
@@ -1944,14 +2894,22 @@ function ControlView() {
                     <span className="library-file">{entry.file}</span>
                   </div>
                   {isInstalled ? (
-                    <button
-                      onClick={() => setDeckShader(libraryDeck, entry.id)}
-                    >
-                      {decks[libraryDeck].shaderId === entry.id &&
-                      decks[libraryDeck].kind === 'shader'
-                        ? 'Selected ✓'
-                        : `Load into Deck ${libraryDeck === 0 ? 'A' : 'B'}`}
-                    </button>
+                    <>
+                      <button
+                        onClick={() => setLibPreviewId(entry.id)}
+                        title="Audition this shader in the Browser preview above"
+                      >
+                        👁 Preview
+                      </button>
+                      <button
+                        onClick={() => setDeckShader(libraryDeck, entry.id)}
+                      >
+                        {decks[libraryDeck].shaderId === entry.id &&
+                        decks[libraryDeck].kind === 'shader'
+                          ? 'Selected ✓'
+                          : `Load into Deck ${libraryDeck === 0 ? 'A' : 'B'}`}
+                      </button>
+                    </>
                   ) : (
                     <button
                       disabled={installing}
@@ -1993,6 +2951,7 @@ function ControlView() {
                     <span className="library-file">{m.file}</span>
                   </div>
                   {m.error && <span className="error">{m.error}</span>}
+                  <button onClick={() => setLibPreviewId(m.id)} title="Audition this shader in the Browser preview above">👁 Preview</button>
                   <button onClick={() => void uninstallShader(m.file)}>Uninstall</button>
                 </div>
               ))}
@@ -2222,9 +3181,11 @@ function ControlView() {
                   }
                   aria-label="Surface source"
                 >
-                  <option value="mix">Mix (both decks)</option>
-                  <option value="deckA">Deck A only</option>
-                  <option value="deckB">Deck B only</option>
+                  <option value="mix">Mix (all layers)</option>
+                  <option value="deckA">Layer A only</option>
+                  <option value="deckB">Layer B only</option>
+                  <option value="deckC">Layer C only</option>
+                  <option value="deckD">Layer D only</option>
                 </select>
                 <button onClick={() => updateMapping((m) => ({ ...m, selectedId: s.id }))}>
                   {s.id === mapping.selectedId ? 'Selected ✓' : 'Edit'}
@@ -2259,6 +3220,66 @@ function ControlView() {
                   onChange={(e) => updateSelectedSurface({ gamma: Number(e.target.value) })}
                 />
                 <span className="value">{selectedSurface.gamma.toFixed(2)}</span>
+              </div>
+              <h3>Input rect — {selectedSurface.name}</h3>
+              <p className="note">
+                Which part of the canvas this surface samples (Resolume&apos;s
+                Input Selection). The corners stay as the output placement.
+                0..1 in canvas UV — e.g. x 0.5, w 0.5 takes the right half.
+              </p>
+              <div className="param-row">
+                <label>X</label>
+                <input type="range" min={0} max={1} step={0.01} value={selectedSurface.inputRect.x}
+                  onChange={(e) => updateSelectedSurface({ inputRect: { ...selectedSurface.inputRect, x: Number(e.target.value) } })} />
+                <span className="value">{selectedSurface.inputRect.x.toFixed(2)}</span>
+                <label>Y</label>
+                <input type="range" min={0} max={1} step={0.01} value={selectedSurface.inputRect.y}
+                  onChange={(e) => updateSelectedSurface({ inputRect: { ...selectedSurface.inputRect, y: Number(e.target.value) } })} />
+                <span className="value">{selectedSurface.inputRect.y.toFixed(2)}</span>
+                <label>W</label>
+                <input type="range" min={0.05} max={1} step={0.01} value={selectedSurface.inputRect.w}
+                  onChange={(e) => updateSelectedSurface({ inputRect: { ...selectedSurface.inputRect, w: Number(e.target.value) } })} />
+                <span className="value">{selectedSurface.inputRect.w.toFixed(2)}</span>
+                <label>H</label>
+                <input type="range" min={0.05} max={1} step={0.01} value={selectedSurface.inputRect.h}
+                  onChange={(e) => updateSelectedSurface({ inputRect: { ...selectedSurface.inputRect, h: Number(e.target.value) } })} />
+                <span className="value">{selectedSurface.inputRect.h.toFixed(2)}</span>
+              </div>
+              <div className="row">
+                <label className="status">
+                  Rotation{' '}
+                  <select
+                    value={selectedSurface.rotation}
+                    onChange={(e) => updateSelectedSurface({ rotation: Number(e.target.value) as 0 | 90 | 270 })}
+                    aria-label="Input rotation"
+                  >
+                    <option value={0}>0°</option>
+                    <option value={90}>90°</option>
+                    <option value={270}>270°</option>
+                  </select>
+                </label>
+                <label className="status">
+                  Fit{' '}
+                  <select
+                    value={selectedSurface.fit}
+                    onChange={(e) =>
+                      updateSelectedSurface({ fit: e.target.value as MapSurface['fit'] })
+                    }
+                    aria-label="Surface fit mode"
+                    title="How this surface's input fits its output quad: Stretch warps, Fill crops with no distortion, Fit shows the whole input letterboxed"
+                  >
+                    <option value="stretch">Stretch — warp to the quad</option>
+                    <option value="fill">Fill — crop, no distortion</option>
+                    <option value="fit">Fit — whole input, letterboxed</option>
+                  </select>
+                </label>
+                <button
+                  onClick={() => updateSelectedSurface((surf) => matchOutputShape(surf))}
+                  title="Set this surface's input rect to match its output quad's aspect — the pixel-perfect LED shortcut"
+                >
+                  ▣ Match Output Shape
+                </button>
+                <span className="status">For rotated LED panels, rotate the input here — the output quad stays put.</span>
               </div>
               <div className="param-row">
                 <label>CRT curl</label>
@@ -2536,6 +3557,46 @@ function ControlView() {
               ))}
             </div>
           )}
+          <h3>Panel grid — LED wall helper</h3>
+          <p className="note">
+            Given a panel size and a layout, generate one surface per
+            live panel (dead tiles get no surface). Each surface samples
+            its panel&apos;s rectangle of the canvas and lands in the
+            matching place on the output, gaps left black.
+          </p>
+          <div className="row">
+            <label>Panel <input type="number" min={8} max={1024} value={panelSpec.panelW} onChange={(e) => setPanelSpec({ ...panelSpec, panelW: Number(e.target.value) || 128 })} aria-label="Panel width px" /> × <input type="number" min={8} max={1024} value={panelSpec.panelH} onChange={(e) => setPanelSpec({ ...panelSpec, panelH: Number(e.target.value) || 128 })} aria-label="Panel height px" /> px</label>
+            <label>Across <input type="number" min={1} max={64} value={panelSpec.across} onChange={(e) => setPanelSpec({ ...panelSpec, across: Number(e.target.value) || 1 })} aria-label="Panels across" /></label>
+            <label>Down <input type="number" min={1} max={64} value={panelSpec.down} onChange={(e) => setPanelSpec({ ...panelSpec, down: Number(e.target.value) || 1 })} aria-label="Panels down" /></label>
+            <label>Gap <input type="number" min={0} max={256} value={panelSpec.gap} onChange={(e) => setPanelSpec({ ...panelSpec, gap: Number(e.target.value) || 0 })} aria-label="Gap px" /> px</label>
+            <label>Dead tiles <input type="text" placeholder="e.g. 2,1" value={panelSpec.dead} onChange={(e) => setPanelSpec({ ...panelSpec, dead: e.target.value })} aria-label="Dead tiles as col,row" /></label>
+          </div>
+          <div className="row">
+            <button
+              onClick={() => {
+                const spec = {
+                  panelW: panelSpec.panelW, panelH: panelSpec.panelH,
+                  panelsAcross: panelSpec.across, panelsDown: panelSpec.down,
+                  gap: panelSpec.gap,
+                  deadTiles: panelSpec.dead.split(/[,;\s]+/).filter(Boolean),
+                }
+                const total = panelGridTotal(spec)
+                const rects = panelGridRects(spec)
+                const surfaces = rects.map((r) => {
+                  const surf = validSurface(null, r.name)
+                  return { ...surf, inputRect: r.inputRect, corners: r.corners }
+                })
+                updateMapping((m) => ({ ...m, surfaces, selectedId: surfaces[0]?.id ?? null, enabled: true }))
+                setCanvas({ ...canvasRef.current, preset: 'custom', width: total.width, height: total.height })
+              }}
+            >
+              ▦ Generate {panelSpec.across}×{panelSpec.down} grid + set canvas to wall size
+            </button>
+            <span className="status">
+              Wall size: {panelSpec.across * panelSpec.panelW + (panelSpec.across - 1) * panelSpec.gap} × {panelSpec.down * panelSpec.panelH + (panelSpec.down - 1) * panelSpec.gap} px
+              {' · '}dead tiles are &quot;col,row&quot; (0-based), comma-separated.
+            </span>
+          </div>
         </section>
 
         <section className="panel output-panel">
@@ -2564,6 +3625,14 @@ function ControlView() {
               : '—'}
             {' '}The output window goes fullscreen on the selected (external if present) display.
           </p>
+          <div className="row">
+            <button className="transport-play" onClick={() => void showOutput2()}>▶ Second output (windowed, {canvasState.width}×{canvasState.height})</button>
+            <button className="transport-stop" onClick={() => void hideOutput2()}>■ Hide second output</button>
+            <span className="status">
+              Second output: {output2State ? (output2State.visible ? 'visible' : 'hidden') : '—'}
+              {' · '}Same picture as the main output, at canvas size.
+            </span>
+          </div>
 
           <h3>Recording</h3>
           <p className="note">
@@ -2605,7 +3674,828 @@ function ControlView() {
           </p>
         </section>
       </div>
+
+      <div className={view === 'lab' ? 'lab-view' : 'lab-view view-hidden'}>
+        <section className="panel lab-intro">
+          <h2>FX Lab — v0.6 Phase 2</h2>
+          <p className="note">
+            Cue monitor, animation, presets, palette, lyrics and media
+            tools. The show keeps running behind this screen — the
+            preview, output and audio never stop.
+          </p>
+          <div className="row">
+            <button className="settings-button" onClick={() => setView('performance')}>
+              ← Back to performance
+            </button>
+            <button className="settings-button" onClick={doUndo} disabled={undoSize === 0}>
+              ↩ Undo{undoSize > 0 ? ` (${undoSize})` : ''}
+            </button>
+            <span className="status">
+              Undo is session-only (Ctrl+Z) — it covers scene fires,
+              pedal add/remove/move, preset fires and deck source
+              changes. Sliders are not snapshotted.
+            </span>
+          </div>
+        </section>
+
+        <section className="panel cue-panel">
+          <h2>🎧 Cue Monitor — preview before live</h2>
+          <p className="note">
+            Audition any layer here before it goes live — DJ
+            headphone-cueing for video. The mix preview and the output
+            are untouched by the cue.
+          </p>
+          <div className="row">
+            {([0, 1, 2, 3] as const).map((i) => (
+              <button
+                key={i}
+                className={cueLayer === i ? 'cue-active' : ''}
+                onClick={() => setCueLayer(cueLayer === i ? null : i)}
+              >
+                {cueLayer === i ? `Cued: Layer ${LAYER_LABELS[i]} ✓` : `Cue Layer ${LAYER_LABELS[i]}`}
+              </button>
+            ))}
+            <button disabled={cueLayer === null} onClick={() => setCueLayer(null)}>Clear cue</button>
+          </div>
+          <div className="cue-deck">
+            <canvas ref={cueCanvasRef} className="cue-canvas" />
+            {cueLayer === null && (
+              <p className="note">No layer cued — pick one above, or hit 🎧 Cue on a Layer card.</p>
+            )}
+          </div>
+        </section>
+
+        <section className="panel anim-panel">
+          <h2>🎛 Animation, Macros &amp; FFT</h2>
+          <p className="note">
+            Animate any knob on a loop, drive knobs from the mic, or
+            tie one dial to many knobs. Animated values are per-frame
+            only — your knobs never move.
+          </p>
+          <h3>Macro dials — one dial, many knobs (MIDI-learnable)</h3>
+          {animation.macros.map((macro, mi) => (
+            <div className="macro-row" key={macro.id}>
+              <input
+                type="text"
+                value={macro.name}
+                aria-label={`Macro ${mi + 1} name`}
+                onChange={(e) =>
+                  updateAnimation((a) => ({
+                    ...a,
+                    macros: a.macros.map((m, j) =>
+                      j === mi ? { ...m, name: e.target.value.slice(0, 24) } : m,
+                    ),
+                  }))
+                }
+              />
+              <input
+                type="range" min={0} max={1} step={0.01} value={macro.value}
+                aria-label={`${macro.name} value`}
+                onChange={(e) =>
+                  updateAnimation((a) => ({
+                    ...a,
+                    macros: a.macros.map((m, j) =>
+                      j === mi ? { ...m, value: Number(e.target.value) } : m,
+                    ),
+                  }))
+                }
+              />
+              <span className="value">{macro.value.toFixed(2)}</span>
+              <button
+                className={midi.learnTarget === `macro:${mi}` ? 'learn active' : 'learn'}
+                onClick={() => midi.setLearnTarget(midi.learnTarget === `macro:${mi}` ? null : `macro:${mi}`)}
+                title="MIDI Learn: click, then move a knob/fader"
+              >
+                {midi.learnTarget === `macro:${mi}` ? 'Move a knob…' : 'Learn'}
+              </button>
+              {macro.links.map((l, li) => (
+                <span className="cue-chip" key={`${l.target}-${li}`}>
+                  {resolveTarget(l.target, decks, installed)?.label ?? l.target}
+                  <input
+                    type="range" min={-1} max={1} step={0.05} value={l.amount}
+                    aria-label="Link amount"
+                    onChange={(e) =>
+                      updateAnimation((a) => ({
+                        ...a,
+                        macros: a.macros.map((m, j) =>
+                          j === mi
+                            ? { ...m, links: m.links.map((x, k) => (k === li ? { ...x, amount: Number(e.target.value) } : x)) }
+                            : m,
+                        ),
+                      }))
+                    }
+                  />
+                  <span className="value">×{l.amount.toFixed(2)}</span>
+                  <button
+                    className="cue-x"
+                    onClick={() =>
+                      updateAnimation((a) => ({
+                        ...a,
+                        macros: a.macros.map((m, j) =>
+                          j === mi ? { ...m, links: m.links.filter((_, k) => k !== li) } : m,
+                        ),
+                      }))
+                    }
+                    title="Remove this link"
+                  >
+                    ✕
+                  </button>
+                </span>
+              ))}
+            </div>
+          ))}
+          <div className="row">
+            <select
+              value={macroLinkMacro}
+              onChange={(e) => setMacroLinkMacro(Number(e.target.value))}
+              aria-label="Macro to link to"
+            >
+              {animation.macros.map((m, i) => (
+                <option key={m.id} value={i}>{m.name}</option>
+              ))}
+            </select>
+            <AnimTargetSelect value={macroLinkTarget} onChange={setMacroLinkTarget} decks={decks} installed={installed} />
+            <button
+              onClick={() =>
+                updateAnimation((a) => ({
+                  ...a,
+                  macros: a.macros.map((m, j) =>
+                    j === macroLinkMacro
+                      ? { ...m, links: [...m.links, { target: macroLinkTarget, amount: 0.5 }] }
+                      : m,
+                  ),
+                }))
+              }
+            >
+              ＋ Link to macro
+            </button>
+          </div>
+          <h3>Timeline — animate a knob</h3>
+          {animation.links.length === 0 && (
+            <p className="note">No animations yet — pick a target below and add one.</p>
+          )}
+          {animation.links.map((link) => (
+            <div className="anim-row" key={link.id}>
+              <strong>{resolveTarget(link.target, decks, installed)?.label ?? link.target}</strong>
+              <select
+                value={link.waveform}
+                onChange={(e) =>
+                  updateAnimation((a) => ({
+                    ...a,
+                    links: a.links.map((x) => (x.id === link.id ? { ...x, waveform: e.target.value as typeof link.waveform } : x)),
+                  }))
+                }
+                aria-label="Waveform"
+              >
+                <option value="sine">Sine</option>
+                <option value="triangle">Triangle</option>
+                <option value="square">Square</option>
+                <option value="saw">Saw</option>
+                <option value="random">Random (stepped)</option>
+              </select>
+              <label className="status">
+                Rate{' '}
+                <input
+                  type="number" min={0.01} max={10} step={0.05} value={link.rate}
+                  onChange={(e) =>
+                    updateAnimation((a) => ({
+                      ...a,
+                      links: a.links.map((x) => (x.id === link.id ? { ...x, rate: Math.min(10, Math.max(0.01, Number(e.target.value) || 1)) } : x)),
+                    }))
+                  }
+                  aria-label="Animation rate"
+                />
+              </label>
+              <select
+                value={link.rateUnit}
+                onChange={(e) =>
+                  updateAnimation((a) => ({
+                    ...a,
+                    links: a.links.map((x) => (x.id === link.id ? { ...x, rateUnit: e.target.value as typeof link.rateUnit } : x)),
+                  }))
+                }
+                aria-label="Rate unit"
+              >
+                <option value="hz">Hz</option>
+                <option value="beats">per beat</option>
+              </select>
+              <label className="status">
+                Depth{' '}
+                <input
+                  type="range" min={0} max={1} step={0.01} value={link.depth}
+                  onChange={(e) =>
+                    updateAnimation((a) => ({
+                      ...a,
+                      links: a.links.map((x) => (x.id === link.id ? { ...x, depth: Number(e.target.value) } : x)),
+                    }))
+                  }
+                  aria-label="Animation depth"
+                />
+              </label>
+              <label className="status">
+                Offset{' '}
+                <input
+                  type="range" min={0} max={1} step={0.01} value={link.offset}
+                  onChange={(e) =>
+                    updateAnimation((a) => ({
+                      ...a,
+                      links: a.links.map((x) => (x.id === link.id ? { ...x, offset: Number(e.target.value) } : x)),
+                    }))
+                  }
+                  aria-label="Animation offset"
+                />
+              </label>
+              <select
+                value={link.mode}
+                onChange={(e) =>
+                  updateAnimation((a) => ({
+                    ...a,
+                    links: a.links.map((x) => (x.id === link.id ? { ...x, mode: e.target.value as typeof link.mode } : x)),
+                  }))
+                }
+                aria-label="Animation mode"
+              >
+                <option value="loop">Loop</option>
+                <option value="pingpong">Ping-pong</option>
+                <option value="oneshot">One-shot</option>
+              </select>
+              <label className="toggle">
+                <input
+                  type="checkbox" checked={link.enabled}
+                  onChange={(e) =>
+                    updateAnimation((a) => ({
+                      ...a,
+                      links: a.links.map((x) => (x.id === link.id ? { ...x, enabled: e.target.checked } : x)),
+                    }))
+                  }
+                />{' '}
+                On
+              </label>
+              <button
+                onClick={() =>
+                  updateAnimation((a) => ({ ...a, links: a.links.filter((x) => x.id !== link.id) }))
+                }
+              >
+                Delete
+              </button>
+            </div>
+          ))}
+          <div className="row">
+            <AnimTargetSelect value={animTarget} onChange={setAnimTarget} decks={decks} installed={installed} />
+            <button
+              onClick={() =>
+                updateAnimation((a) => ({
+                  ...a,
+                  links: [
+                    ...a.links,
+                    {
+                      id: newAnimId('anim'),
+                      target: animTarget,
+                      waveform: 'sine',
+                      rate: 1,
+                      rateUnit: 'hz',
+                      offset: 0.5,
+                      depth: 0.5,
+                      mode: 'loop',
+                      enabled: true,
+                    },
+                  ],
+                }))
+              }
+            >
+              ＋ Add animation
+            </button>
+          </div>
+          <h3>FFT — which band drives which knob</h3>
+          {animation.fft.length === 0 && (
+            <p className="note">No FFT routes yet — e.g. bass → kaleidoscope segments, highs → hue.</p>
+          )}
+          {animation.fft.map((route) => (
+            <div className="anim-row" key={route.id}>
+              <select
+                value={route.band}
+                onChange={(e) =>
+                  updateAnimation((a) => ({
+                    ...a,
+                    fft: a.fft.map((x) => (x.id === route.id ? { ...x, band: e.target.value as typeof route.band } : x)),
+                  }))
+                }
+                aria-label="Audio band"
+              >
+                <option value="bass">Bass</option>
+                <option value="mid">Mid</option>
+                <option value="treble">Treble</option>
+                <option value="level">Level</option>
+              </select>
+              <span>→</span>
+              <strong>{resolveTarget(route.target, decks, installed)?.label ?? route.target}</strong>
+              <label className="status">
+                Amount{' '}
+                <input
+                  type="range" min={-1} max={1} step={0.05} value={route.amount}
+                  onChange={(e) =>
+                    updateAnimation((a) => ({
+                      ...a,
+                      fft: a.fft.map((x) => (x.id === route.id ? { ...x, amount: Number(e.target.value) } : x)),
+                    }))
+                  }
+                  aria-label="FFT amount"
+                />
+              </label>
+              <span className="value">×{route.amount.toFixed(2)}</span>
+              <label className="toggle">
+                <input
+                  type="checkbox" checked={route.enabled}
+                  onChange={(e) =>
+                    updateAnimation((a) => ({
+                      ...a,
+                      fft: a.fft.map((x) => (x.id === route.id ? { ...x, enabled: e.target.checked } : x)),
+                    }))
+                  }
+                />{' '}
+                On
+              </label>
+              <button
+                onClick={() =>
+                  updateAnimation((a) => ({ ...a, fft: a.fft.filter((x) => x.id !== route.id) }))
+                }
+              >
+                Delete
+              </button>
+            </div>
+          ))}
+          <div className="row">
+            <select
+              value={fftBand}
+              onChange={(e) => setFftBand(e.target.value as typeof fftBand)}
+              aria-label="Audio band"
+            >
+              <option value="bass">Bass</option>
+              <option value="mid">Mid</option>
+              <option value="treble">Treble</option>
+              <option value="level">Level</option>
+            </select>
+            <span>→</span>
+            <AnimTargetSelect value={fftTarget} onChange={setFftTarget} decks={decks} installed={installed} />
+            <button
+              onClick={() =>
+                updateAnimation((a) => ({
+                  ...a,
+                  fft: [...a.fft, { id: newAnimId('fft'), band: fftBand, target: fftTarget, amount: 0.5, enabled: true }],
+                }))
+              }
+            >
+              ＋ Add FFT route
+            </button>
+          </div>
+          <h3>Clip Position — a knob follows the playhead</h3>
+          {animation.clipLinks.length === 0 && (
+            <p className="note">No clip-position links yet — a knob that sweeps 0→1 as the clip plays.</p>
+          )}
+          {animation.clipLinks.map((link) => (
+            <div className="anim-row" key={link.id}>
+              <span>Layer {LAYER_LABELS[link.layer]} playhead →</span>
+              <strong>{resolveTarget(link.target, decks, installed)?.label ?? link.target}</strong>
+              <label className="status">
+                Depth{' '}
+                <input
+                  type="range" min={0} max={1} step={0.01} value={link.depth}
+                  onChange={(e) =>
+                    updateAnimation((a) => ({
+                      ...a,
+                      clipLinks: a.clipLinks.map((x) => (x.id === link.id ? { ...x, depth: Number(e.target.value) } : x)),
+                    }))
+                  }
+                  aria-label="Clip position depth"
+                />
+              </label>
+              <label className="toggle">
+                <input
+                  type="checkbox" checked={link.enabled}
+                  onChange={(e) =>
+                    updateAnimation((a) => ({
+                      ...a,
+                      clipLinks: a.clipLinks.map((x) => (x.id === link.id ? { ...x, enabled: e.target.checked } : x)),
+                    }))
+                  }
+                />{' '}
+                On
+              </label>
+              <button
+                onClick={() =>
+                  updateAnimation((a) => ({ ...a, clipLinks: a.clipLinks.filter((x) => x.id !== link.id) }))
+                }
+              >
+                Delete
+              </button>
+            </div>
+          ))}
+          <div className="row">
+            <select
+              value={clipLinkLayer}
+              onChange={(e) => setClipLinkLayer(Number(e.target.value))}
+              aria-label="Clip layer"
+            >
+              {([0, 1, 2, 3] as const).map((i) => (
+                <option key={i} value={i}>Layer {LAYER_LABELS[i]}</option>
+              ))}
+            </select>
+            <span>playhead →</span>
+            <AnimTargetSelect value={clipLinkTarget} onChange={setClipLinkTarget} decks={decks} installed={installed} />
+            <button
+              onClick={() =>
+                updateAnimation((a) => ({
+                  ...a,
+                  clipLinks: [
+                    ...a.clipLinks,
+                    { id: newAnimId('clip'), layer: clipLinkLayer, target: clipLinkTarget, offset: 0, depth: 1, enabled: true },
+                  ],
+                }))
+              }
+            >
+              ＋ Add clip link
+            </button>
+          </div>
+        </section>
+
+        <section className="panel presets-panel">
+          <h2>🎛 Pedal Presets &amp; Master Chain</h2>
+          <p className="note">
+            Save a pedal chain as a named preset; fire it onto any layer
+            like a scene — an effect clip. The master chain runs over
+            the whole composite, after the mix, before the output.
+          </p>
+          <h3>Save a preset</h3>
+          <div className="row">
+            <select
+              value={presetSaveLayer}
+              onChange={(e) => setPresetSaveLayer(Number(e.target.value))}
+              aria-label="Save chain from layer"
+            >
+              {([0, 1, 2, 3] as const).map((i) => (
+                <option key={i} value={i}>Layer {LAYER_LABELS[i]}</option>
+              ))}
+            </select>
+            <input
+              type="text"
+              placeholder="Preset name…"
+              value={presetName}
+              onChange={(e) => setPresetName(e.target.value)}
+            />
+            <button
+              disabled={decks[presetSaveLayer].pedals.length === 0}
+              onClick={savePreset}
+            >
+              ＋ Save chain as preset
+            </button>
+            <span className="status">
+              {decks[presetSaveLayer].pedals.length === 0
+                ? 'That layer has no pedals to save.'
+                : `${decks[presetSaveLayer].pedals.length} pedal(s) on Layer ${LAYER_LABELS[presetSaveLayer]}.`}
+            </span>
+          </div>
+          <h3>Presets</h3>
+          {pedalPresets.length === 0 && (
+            <p className="note">No presets yet — build a chain on a layer, then save it.</p>
+          )}
+          {pedalPresets.map((preset) => (
+            <div className="library-row tape-row" key={preset.id}>
+              <div className="library-info">
+                <strong>{preset.name}</strong>
+                <span className="library-meta">
+                  {preset.pedals.length} pedal{preset.pedals.length === 1 ? '' : 's'}
+                  {' — '}
+                  {preset.pedals.map((p) => PEDAL_DEFS.find((d) => d.type === p.type)?.label ?? p.type).join(', ')}
+                </span>
+              </div>
+              <select
+                value={presetFireLayer}
+                onChange={(e) => setPresetFireLayer(Number(e.target.value))}
+                aria-label="Fire preset onto layer"
+              >
+                {([0, 1, 2, 3] as const).map((i) => (
+                  <option key={i} value={i}>Layer {LAYER_LABELS[i]}</option>
+                ))}
+              </select>
+              <button onClick={() => firePreset(preset, presetFireLayer)}>
+                ▶ Fire onto Layer {LAYER_LABELS[presetFireLayer]}
+              </button>
+              <button onClick={() => setPedalPresets(pedalPresets.filter((p) => p.id !== preset.id))}>
+                Delete
+              </button>
+            </div>
+          ))}
+          <h3>Master chain — whole composite</h3>
+          <p className="note">
+            Runs after the mix, before present — one more pedalboard
+            for the entire picture (a VHS pass over everything, a
+            master vignette…). MIDI-learnable like any deck chain.
+          </p>
+          <div className="row">
+            <select
+              value={masterAddType}
+              onChange={(e) => setMasterAddType(e.target.value as PedalType)}
+            >
+              <optgroup label="Audio DSP">
+                {PEDAL_DEFS.filter((d) => d.kind === 'audio').map((d) => (
+                  <option key={d.type} value={d.type}>{d.label}</option>
+                ))}
+              </optgroup>
+              <optgroup label="Video FX">
+                {PEDAL_DEFS.filter((d) => d.kind === 'video').map((d) => (
+                  <option key={d.type} value={d.type}>{d.label}</option>
+                ))}
+              </optgroup>
+            </select>
+            <button
+              disabled={masterPedals.length >= MAX_PEDALS}
+              onClick={() => setMasterPedals([...masterPedals, newPedal(masterAddType)])}
+            >
+              Add pedal
+            </button>
+            <span className="status">
+              {masterPedals.length}/{MAX_PEDALS} pedals
+              {masterPedals.length === 0 && ' — master chain empty, mix passes through clean.'}
+            </span>
+          </div>
+          {masterPedals.map((pedal, idx) => (
+            <PedalRow
+              key={pedal.id}
+              pedal={pedal}
+              index={idx}
+              isFirst={idx === 0}
+              isLast={idx === masterPedals.length - 1}
+              midi={midi}
+              onToggle={(enabled) =>
+                setMasterPedals(masterPedals.map((p) => (p.id === pedal.id ? { ...p, enabled } : p)))
+              }
+              onWet={(wet) =>
+                setMasterPedals(masterPedals.map((p) => (p.id === pedal.id ? { ...p, wet } : p)))
+              }
+              onParam={(key, value) =>
+                setMasterPedals(
+                  masterPedals.map((p) =>
+                    p.id === pedal.id ? { ...p, params: { ...p.params, [key]: value } } : p,
+                  ),
+                )
+              }
+              onMove={(dir) => {
+                const arr = [...masterPedals]
+                const j = idx + dir
+                if (j < 0 || j >= arr.length) return
+                ;[arr[idx], arr[j]] = [arr[j], arr[idx]]
+                setMasterPedals(arr)
+              }}
+              onRemove={() => setMasterPedals(masterPedals.filter((p) => p.id !== pedal.id))}
+            />
+          ))}
+        </section>
+
+        <section className="panel palette-panel">
+          <h2>🎨 Colour Palette</h2>
+          <p className="note">
+            A little tape-box of colours that steps on the beat and
+            drives the hue. Click a swatch to jump to it; arm the
+            eyedropper and click the preview to steal a colour off the
+            picture.
+          </p>
+          <div className="palette-row">
+            {palette.colours.map((c, i) => (
+              <button
+                key={i}
+                className={`palette-swatch${palette.current === i ? ' palette-current' : ''}`}
+                style={{ background: c }}
+                onClick={() => setPalette({ ...palette, current: i })}
+                title={`${c} — click to make current`}
+              >
+                {c}
+              </button>
+            ))}
+          </div>
+          <div className="row">
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={palette.cycleOnBeat}
+                onChange={(e) => setPalette({ ...palette, cycleOnBeat: e.target.checked })}
+              />{' '}
+              Cycle on the beat
+            </label>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={palette.drivesHue}
+                onChange={(e) => setPalette({ ...palette, drivesHue: e.target.checked })}
+              />{' '}
+              Drives hue
+            </label>
+            <button
+              className={eyedropArmed ? 'learn active' : ''}
+              onClick={() => setEyedropArmed(!eyedropArmed)}
+              title="Arm the eyedropper, then click the mix preview"
+            >
+              🎨 {eyedropArmed ? 'Click the preview…' : 'Eyedropper'}
+            </button>
+          </div>
+          <div className="row">
+            <label className="status">
+              Current colour{' '}
+              <input
+                type="color"
+                value={palette.colours[palette.current] ?? '#000000'}
+                onChange={(e) => {
+                  const colours = [...palette.colours]
+                  colours[palette.current] = e.target.value
+                  setPalette({ ...palette, colours })
+                }}
+                aria-label="Current palette colour"
+              />
+            </label>
+            <button onClick={() => setPalette(defaultPalette())}>Reset palette</button>
+            <span className="status">
+              Now: {palette.colours[palette.current]} · hue {hexToHue(palette.colours[palette.current] ?? '#000000').toFixed(2)}
+            </span>
+          </div>
+        </section>
+
+        <section className="panel lyrics-panel">
+          <h2>📼 Lyric Player — teleprompter tape</h2>
+          <p className="note">
+            Load a .txt or .srt file. The current line becomes the text
+            overlay — it rides the output like any overlay. Live reload
+            re-reads the file while you edit it (Electron only).
+          </p>
+          <div className="row">
+            <button onClick={() => void loadLyricsFile()}>📂 Load .txt / .srt…</button>
+            <button disabled={!lyrics.filePath} onClick={() => void reloadLyrics()}>↻ Re-read file</button>
+            <span className="status">
+              {lyrics.fileName
+                ? `${lyrics.fileName} — ${lyrics.lines.length} lines`
+                : 'No file loaded.'}
+            </span>
+          </div>
+          <div className="row">
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={lyrics.enabled}
+                disabled={lyrics.lines.length === 0}
+                onChange={(e) => setLyrics({ ...lyrics, enabled: e.target.checked })}
+              />{' '}
+              Show as overlay
+            </label>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={lyrics.liveReload}
+                disabled={!lyrics.filePath}
+                onChange={(e) => setLyrics({ ...lyrics, liveReload: e.target.checked })}
+                title="Re-reads the file every 2 seconds"
+              />{' '}
+              Live reload
+            </label>
+            <label className="status">
+              Auto-advance{' '}
+              <input
+                type="number" min={0} max={600} step={1} value={lyrics.autoAdvanceSec}
+                onChange={(e) =>
+                  setLyrics({ ...lyrics, autoAdvanceSec: Math.max(0, Number(e.target.value) || 0) })
+                }
+                aria-label="Auto-advance seconds per line"
+              />
+              s / line (0 = off)
+            </label>
+          </div>
+          <div className="lyrics-current">
+            {lyrics.lines.length > 0 ? lyrics.lines[lyrics.index] : '—'}
+          </div>
+          <div className="row">
+            <button
+              disabled={lyrics.lines.length === 0}
+              onClick={() => setLyrics({ ...lyrics, index: 0 })}
+            >
+              ⏮ Reset
+            </button>
+            <button
+              disabled={lyrics.lines.length === 0}
+              onClick={() => setLyrics({ ...lyrics, index: Math.max(0, lyrics.index - 1) })}
+            >
+              ◀ Previous
+            </button>
+            <button
+              disabled={lyrics.lines.length === 0}
+              onClick={() => setLyrics({ ...lyrics, index: Math.min(lyrics.lines.length - 1, lyrics.index + 1) })}
+            >
+              Next ▶
+            </button>
+            <span className="status">
+              {lyrics.lines.length > 0 ? `Line ${lyrics.index + 1} of ${lyrics.lines.length}` : ''}
+            </span>
+          </div>
+          <div className="lyrics-list">
+            {lyrics.lines.map((line, i) => (
+              <button
+                key={i}
+                className={i === lyrics.index ? 'lyrics-line lyrics-current-line' : 'lyrics-line'}
+                onClick={() => setLyrics({ ...lyrics, index: i })}
+              >
+                {line}
+              </button>
+            ))}
+          </div>
+        </section>
+
+        <section className="panel media-panel">
+          <h2>🗄 Media Manager &amp; Converter</h2>
+          <p className="note">
+            Every clip in the show, where it lives, and whether the file
+            is still there. Relink a moved file; convert a clip to
+            .webm (real-time, video-only — BTVJ plays clips muted).
+          </p>
+          <div className="row">
+            <button onClick={() => void checkClips()}>🔍 Check all clips</button>
+            <span className="status">Missing = the file moved or was deleted. Relink picks the new location.</span>
+          </div>
+          {([0, 1, 2, 3] as const).map((i) => {
+            const d = decks[i]
+            if (d.kind !== 'clip' || !d.clipPath) return null
+            const st = clipStatus[i]
+            const converting = convertState?.layer === i
+            return (
+              <div className="library-row tape-row" key={i}>
+                <div className="library-info">
+                  <strong>Layer {LAYER_LABELS[i]} — {d.clipName ?? d.clipPath}</strong>
+                  <span className="library-meta">{d.clipPath}</span>
+                  <span className="library-file">
+                    {st === 'missing'
+                      ? '⚠ MISSING — file not found'
+                      : st === 'ok'
+                        ? '✓ File found'
+                        : st === 'unknown'
+                          ? '? Not checked (browser preview can’t see the disk)'
+                          : 'Not checked yet'}
+                    {clipDurations[i] > 0 ? ` · ${Math.round(clipDurations[i])}s` : ''}
+                  </span>
+                </div>
+                <button onClick={() => void relinkClip(i)}>Relink…</button>
+                <button disabled={converting} onClick={() => void runConvert(i)}>
+                  {converting ? 'Converting…' : 'Convert to .webm'}
+                </button>
+              </div>
+            )
+          })}
+          {decks.every((d) => d.kind !== 'clip') && (
+            <p className="note">No clips loaded — pick a video file on a Layer card first.</p>
+          )}
+          {convertState && (
+            <div className="row">
+              <span className="status">{convertState.status}</span>
+              {convertState.progress > 0 && convertState.progress < 1 && (
+                <button onClick={() => convertAbortRef.current?.abort()}>Cancel convert</button>
+              )}
+            </div>
+          )}
+        </section>
+      </div>
     </div>
+  )
+}
+
+/** Target picker for animation / FFT / macro links: every
+ *  animatable knob, grouped. A target whose pedal/shader is gone
+ *  shows as "(gone)" rather than vanishing the row. */
+function AnimTargetSelect({
+  value,
+  onChange,
+  decks,
+  installed,
+}: {
+  value: string
+  onChange: (v: string) => void
+  decks: DeckConfig[]
+  installed: InstalledShaderMeta[]
+}) {
+  const targets = listTargets(decks, installed)
+  const groups = new Map<string, { id: string; label: string }[]>()
+  for (const t of targets) {
+    const arr = groups.get(t.group) ?? []
+    arr.push({ id: t.id, label: t.label })
+    groups.set(t.group, arr)
+  }
+  const known = targets.some((t) => t.id === value)
+  return (
+    <select value={value} onChange={(e) => onChange(e.target.value)} aria-label="Animation target">
+      {!known && <option value={value}>{value} (gone)</option>}
+      {[...groups.entries()].map(([g, items]) => (
+        <optgroup key={g} label={g}>
+          {items.map((t) => (
+            <option key={t.id} value={t.id}>
+              {t.label}
+            </option>
+          ))}
+        </optgroup>
+      ))}
+    </select>
   )
 }
 
@@ -3027,9 +4917,31 @@ function DeckCard({
   clipError,
   onShader,
   onKind,
+  onGenerator,
+  onGenParam,
+  onBlend,
+  onSolo,
+  onBypass,
+  onRenderScale,
+  onTransition,
+  onTransitionParam,
+  onFireTransition,
   onOpacity,
   onPlaying,
   onPickClip,
+  cueActive,
+  onToggleCue,
+  onCueJump,
+  onAddCue,
+  onRemoveCue,
+  onSetIn,
+  onSetOut,
+  onClearTrim,
+  onPlayMode,
+  onBeatLoop,
+  onRandomJump,
+  duration,
+  currentTime,
   onIsfValue,
   onUninstall,
   onAddPedal,
@@ -3039,7 +4951,7 @@ function DeckCard({
   onMovePedal,
   onRemovePedal,
 }: {
-  index: 0 | 1
+  index: number
   deck: DeckConfig
   installed: InstalledShaderMeta[]
   activeShader: ActiveShader | null
@@ -3051,9 +4963,32 @@ function DeckCard({
   clipError: string
   onShader: (id: string) => void
   onKind: (kind: DeckConfig['kind']) => void
+  onGenerator: (id: GeneratorId) => void
+  onGenParam: (key: 'speed' | 'density' | 'hue', v: number) => void
+  onBlend: (blend: BlendMode) => void
+  onSolo: (solo: boolean) => void
+  onBypass: (bypassed: boolean) => void
+  onRenderScale: (rs: 0.5 | 0.75 | 1) => void
+  onTransition: (t: import('./transitions').TransitionId) => void
+  onTransitionParam: (key: 'p0' | 'p1' | 'p2' | 'duration', v: number) => void
+  onFireTransition: () => void
   onOpacity: (v: number) => void
   onPlaying: (playing: boolean) => void
   onPickClip: () => void
+  // v0.6 Phase 2 — clip transport + cue monitor.
+  cueActive: boolean
+  onToggleCue: () => void
+  onCueJump: (time: number) => void
+  onAddCue: () => void
+  onRemoveCue: (id: string) => void
+  onSetIn: () => void
+  onSetOut: () => void
+  onClearTrim: () => void
+  onPlayMode: (mode: DeckConfig['playMode']) => void
+  onBeatLoop: (beats: 0 | 1 | 2 | 4) => void
+  onRandomJump: () => void
+  duration: number
+  currentTime: number
   onIsfValue: (name: string, v: IsfValue) => void
   onUninstall: (file: string) => void
   onAddPedal: (type: PedalType) => void
@@ -3064,18 +4999,25 @@ function DeckCard({
   onRemovePedal: (id: string) => void
 }) {
   const [addPedalType, setAddPedalType] = useState<PedalType>('chorus')
-  const label = index === 0 ? 'A' : 'B'
+  const label = LAYER_LABELS[index] ?? String(index + 1)
   const activeValues = activeShader ? (isfValues[activeShader.parsed.id] ?? {}) : {}
+  const fmtT = (s: number) => {
+    if (!Number.isFinite(s) || s < 0) return '0:00'
+    const m = Math.floor(s / 60)
+    const sec = Math.floor(s % 60)
+    return `${m}:${String(sec).padStart(2, '0')}`
+  }
   return (
     <div className={`deck-card deck-${label.toLowerCase()}`}>
-      <h3>Deck {label}</h3>
+      <h3>Layer {label}{index < 2 ? ' — crossfader' : ' — overlay'}</h3>
       <div className="row">
         <select
           value={deck.kind}
           onChange={(e) => onKind(e.target.value as DeckConfig['kind'])}
-          aria-label={`Deck ${label} source`}
+          aria-label={`Layer ${label} source`}
         >
           <option value="shader">Shader</option>
+          <option value="generator">Generator (no file)</option>
           <option value="clip">Video clip</option>
           <option value="camera">Live camera</option>
         </select>
@@ -3083,7 +5025,7 @@ function DeckCard({
           <select
             value={deck.shaderId}
             onChange={(e) => onShader(e.target.value)}
-            aria-label={`Deck ${label} shader`}
+            aria-label={`Layer ${label} shader`}
           >
             <option value="builtin">Built-in Kaleidoscope (default)</option>
             {installed.map((m) => (
@@ -3138,6 +5080,40 @@ function DeckCard({
         </>
       )}
 
+      {deck.kind === 'generator' && (
+        <div className="video-controls">
+          <div className="row">
+            <select
+              value={deck.generatorId}
+              onChange={(e) => onGenerator(e.target.value as GeneratorId)}
+              aria-label={`Layer ${label} generator`}
+            >
+              {GENERATOR_DEFS.map((g) => (
+                <option key={g.id} value={g.id}>{g.label}</option>
+              ))}
+            </select>
+          </div>
+          <p className="note">
+            {GENERATOR_DEFS.find((g) => g.id === deck.generatorId)?.description ?? ''}
+            {' '}No file needed — drawn live, sound-reactive where it makes sense.
+          </p>
+          {(['speed', 'density', 'hue'] as const).map((key) => (
+            <div className="param-row" key={key}>
+              <label>{key === 'speed' ? 'Speed' : key === 'density' ? 'Density' : 'Hue'}</label>
+              <input
+                type="range"
+                min={key === 'speed' ? 0 : key === 'density' ? 0.25 : 0}
+                max={key === 'speed' ? 3 : key === 'density' ? 4 : 1}
+                step={0.01}
+                value={deck.genParams[key]}
+                onChange={(e) => onGenParam(key, Number(e.target.value))}
+              />
+              <span className="value">{deck.genParams[key].toFixed(2)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
       {deck.kind === 'clip' && (
         <div className="video-controls">
           <p className="note">
@@ -3153,12 +5129,85 @@ function DeckCard({
             >
               {deck.playing ? '❚❚ Pause' : '▶ Play'}
             </button>
+            <button disabled={!deck.clipPath} onClick={onRandomJump} title="Jump to a random spot in the clip (between in/out when trimmed)">
+              🎲 Random jump
+            </button>
           </div>
           {clipError && <p className="error">{clipError}</p>}
-          <p className="note">
-            Loops forever, muted. The clip runs through this deck&apos;s
-            pedals, and the output window plays the same file.
-          </p>
+          {/* Tape counter — cue marks on the tape. */}
+          <div className="tape-counter">
+            <span className="tape-time">{fmtT(currentTime)} / {fmtT(duration)}</span>
+            <div className="tape-track" aria-hidden>
+              <div
+                className="tape-playhead"
+                style={{ width: `${duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0}%` }}
+              />
+              {deck.cuePoints.map((cue) => (
+                <button
+                  key={cue.id}
+                  className="tape-cue"
+                  style={{ left: `${duration > 0 ? Math.min(100, (cue.time / duration) * 100) : 0}%` }}
+                  onClick={() => onCueJump(cue.time)}
+                  title={`Cue ${cue.name} — ${fmtT(cue.time)} (click to jump)`}
+                >
+                  ◆
+                </button>
+              ))}
+              {deck.inPoint !== null && (
+                <span className="tape-mark tape-in" style={{ left: `${duration > 0 ? Math.min(100, (deck.inPoint / duration) * 100) : 0}%` }} title={`In ${fmtT(deck.inPoint)}`}>[</span>
+              )}
+              {deck.outPoint !== null && (
+                <span className="tape-mark tape-out" style={{ left: `${duration > 0 ? Math.min(100, (deck.outPoint / duration) * 100) : 0}%` }} title={`Out ${fmtT(deck.outPoint)}`}>]</span>
+              )}
+            </div>
+          </div>
+          <div className="row">
+            <button disabled={!deck.clipPath} onClick={onAddCue} title="Mark a cue point at the current playhead">＋ Mark cue</button>
+            {deck.cuePoints.map((cue) => (
+              <span className="cue-chip" key={cue.id}>
+                <button onClick={() => onCueJump(cue.time)} title={`Jump to ${cue.name} — ${fmtT(cue.time)}`}>
+                  {cue.name} {fmtT(cue.time)}
+                </button>
+                <button className="cue-x" onClick={() => onRemoveCue(cue.id)} title={`Remove ${cue.name}`}>✕</button>
+              </span>
+            ))}
+            {deck.cuePoints.length === 0 && <span className="status">No cue marks — hit ＋ Mark cue on the beat.</span>}
+          </div>
+          <div className="row">
+            <button disabled={!deck.clipPath} onClick={onSetIn} title="Trim: loop starts here">Set In {deck.inPoint !== null ? fmtT(deck.inPoint) : ''}</button>
+            <button disabled={!deck.clipPath} onClick={onSetOut} title="Trim: loop ends here">Set Out {deck.outPoint !== null ? fmtT(deck.outPoint) : ''}</button>
+            <button disabled={deck.inPoint === null && deck.outPoint === null} onClick={onClearTrim}>Clear trim</button>
+          </div>
+          <div className="row">
+            <label className="status">
+              Play{' '}
+              <select
+                value={deck.playMode}
+                onChange={(e) => onPlayMode(e.target.value as DeckConfig['playMode'])}
+                aria-label={`Layer ${label} play mode`}
+              >
+                {PLAY_MODES.map((m) => (
+                  <option key={m.id} value={m.id}>{m.label}</option>
+                ))}
+              </select>
+            </label>
+            <label className="status" title="Re-loop a slice of the clip, live, on the tap-BPM grid">
+              BeatLoopr{' '}
+              <select
+                value={deck.beatLoop}
+                onChange={(e) => onBeatLoop(Number(e.target.value) as 0 | 1 | 2 | 4)}
+                aria-label={`Layer ${label} beat loop`}
+              >
+                <option value={0}>Off</option>
+                <option value={1}>1 beat</option>
+                <option value={2}>2 beats</option>
+                <option value={4}>4 beats</option>
+              </select>
+            </label>
+            <span className="status">
+              {deck.playMode === 'bounce' ? 'Ping-pong is frame-stepped on the way back — short loops hide it best.' : 'Muted, through this deck\u2019s pedals; the output window plays the same file.'}
+            </span>
+          </div>
         </div>
       )}
 
@@ -3187,8 +5236,86 @@ function DeckCard({
         </div>
       )}
 
+      <h4>Layer — blend &amp; transition</h4>
+      <div className="row">
+        <select
+          value={deck.blend}
+          onChange={(e) => onBlend(e.target.value as BlendMode)}
+          aria-label={`Layer ${label} blend mode`}
+        >
+          {BLEND_MODES.map((b) => (
+            <option key={b.id} value={b.id}>{b.label}</option>
+          ))}
+        </select>
+        <label className="toggle">
+          <input type="checkbox" checked={deck.solo} onChange={(e) => onSolo(e.target.checked)} /> Solo
+        </label>
+        <label className="toggle">
+          <input type="checkbox" checked={deck.bypassed} onChange={(e) => onBypass(e.target.checked)} /> Bypass
+        </label>
+        <button
+          className={cueActive ? 'cue-active' : ''}
+          onClick={onToggleCue}
+          title="Cue this layer in the FX Lab cue monitor — audition it before it goes live (the mix is untouched)"
+        >
+          {cueActive ? '🎧 Cued ✓' : '🎧 Cue'}
+        </button>
+        <label className="status">
+          Render{' '}
+          <select
+            value={deck.renderScale}
+            onChange={(e) => onRenderScale(Number(e.target.value) as 0.5 | 0.75 | 1)}
+            aria-label={`Layer ${label} render resolution`}
+          >
+            <option value={1}>Full res</option>
+            <option value={0.75}>¾ res</option>
+            <option value={0.5}>½ res</option>
+          </select>
+        </label>
+      </div>
+      <div className="row">
+        <select
+          value={deck.transition}
+          onChange={(e) => onTransition(e.target.value as import('./transitions').TransitionId)}
+          aria-label={`Layer ${label} transition`}
+        >
+          {TRANSITION_DEFS.map((t) => (
+            <option key={t.id} value={t.id}>{t.label}</option>
+          ))}
+        </select>
+        <button onClick={onFireTransition} title="Fire this layer's transition now">▶ Fire transition</button>
+        <button
+          className={midi.learnTarget === `transition:${label}` ? 'learn active' : 'learn'}
+          onClick={() => midi.setLearnTarget(midi.learnTarget === `transition:${label}` ? null : `transition:${label}`)}
+          title="MIDI Learn: click, then hit a pad — that pad fires this layer's transition"
+        >
+          {midi.learnTarget === `transition:${label}` ? 'Hit a pad…' : 'Learn fire'}
+        </button>
+        <span className="status">
+          {TRANSITION_DEFS.find((t) => t.id === deck.transition)?.description ?? ''}
+        </span>
+      </div>
       <div className="param-row">
-        <label>Deck level</label>
+        <label>Fade time</label>
+        <input
+          type="range" min={0.1} max={5} step={0.1} value={deck.transitionParams.duration}
+          onChange={(e) => onTransitionParam('duration', Number(e.target.value))}
+        />
+        <span className="value">{deck.transitionParams.duration.toFixed(1)}s</span>
+        <label>Amount</label>
+        <input
+          type="range" min={0} max={1} step={0.01} value={deck.transitionParams.p0}
+          onChange={(e) => onTransitionParam('p0', Number(e.target.value))}
+        />
+        <span className="value">{deck.transitionParams.p0.toFixed(2)}</span>
+      </div>
+      <p className="note">
+        The transition fires when this layer&apos;s source changes or a scene fires.
+        {index < 2 ? ' The crossfader still blends A/B underneath it.' : ''}
+      </p>
+
+      <div className="param-row">
+        <label>Layer level</label>
         <input
           type="range" min={0} max={1} step={0.01} value={deck.opacity}
           onChange={(e) => onOpacity(Number(e.target.value))}

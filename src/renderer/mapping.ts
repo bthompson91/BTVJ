@@ -49,7 +49,7 @@ export type MapSurface = {
   name: string
   enabled: boolean
   /** Which picture this surface shows: the mix, or one deck raw. */
-  source: 'mix' | 'deckA' | 'deckB'
+  source: 'mix' | 'deckA' | 'deckB' | 'deckC' | 'deckD'
   /** Four corners in output UV (0..1): TL, TR, BR, BL. */
   corners: [MapCorner, MapCorner, MapCorner, MapCorner]
   mask: SurfaceMask
@@ -60,6 +60,19 @@ export type MapSurface = {
   curl: number
   /** Edge-blend widths (UV, 0..0.5) for projector overlap: L/R/T/B. */
   blend: { left: number; right: number; top: number; bottom: number }
+  /** v0.6 input rect: which part of the canvas this surface samples
+   *  (UV, 0..1) — Resolume's Input Selection half. The corners stay
+   *  as the output placement (Output Transformation half). */
+  inputRect: { x: number; y: number; w: number; h: number }
+  /** Rotation of the sampled input, degrees (LED panels are often
+   *  mounted rotated). 0 / 90 / 270. */
+  rotation: 0 | 90 | 270
+  /** v0.6 Phase 2 — how the surface's input rect fits its output
+   *  quad (Resolume Slice Transform): 'stretch' warps the input
+   *  to the quad (the old behaviour), 'fill' crops the input so it
+   *  covers the quad with no distortion, 'fit' shows the whole
+   *  input letterboxed inside the quad. */
+  fit: 'stretch' | 'fill' | 'fit'
   /** Worn-tape wobble, 0..1 — the quad drifts like a bad VHS. */
   wobble: number
   /** Beat-warp, 0..1 — corners breathe on the beat. */
@@ -133,6 +146,9 @@ export function defaultSurface(id = newSurfaceId(), name = 'Wall'): MapSurface {
       { x: 0, y: 1 },
     ],
     mask: defaultMask(),
+    inputRect: { x: 0, y: 0, w: 1, h: 1 },
+    rotation: 0,
+    fit: 'stretch',
     brightness: 1,
     gamma: 1,
     curl: 0,
@@ -204,7 +220,15 @@ export function validSurface(raw: unknown, fallbackName = 'Surface'): MapSurface
     id: typeof s.id === 'string' && s.id ? s.id : newSurfaceId(),
     name: typeof s.name === 'string' && s.name ? s.name : fallbackName,
     enabled: s.enabled !== false,
-    source: s.source === 'deckA' || s.source === 'deckB' ? s.source : 'mix',
+    source: s.source === 'deckA' || s.source === 'deckB' || s.source === 'deckC' || s.source === 'deckD' ? s.source : 'mix',
+    inputRect: {
+      x: clamp01((s.inputRect as { x?: number } | undefined)?.x ?? 0),
+      y: clamp01((s.inputRect as { y?: number } | undefined)?.y ?? 0),
+      w: clamp01((s.inputRect as { w?: number } | undefined)?.w ?? 1),
+      h: clamp01((s.inputRect as { h?: number } | undefined)?.h ?? 1),
+    },
+    rotation: s.rotation === 90 || s.rotation === 270 ? s.rotation : 0,
+    fit: s.fit === 'fill' || s.fit === 'fit' ? s.fit : 'stretch',
     corners,
     mask: validMask(s.mask),
     brightness: typeof s.brightness === 'number' ? clamp(s.brightness, 0, 2) : 1,
@@ -463,6 +487,28 @@ export function effectiveMapping(
       .map((s) => ({ ...s, corners: effectiveCorners(s, time, beat) })),
     testPattern: mapping.testPattern,
   }
+}
+
+/** Resolume's "Match Output Shape": set the surface's input rect
+ *  to the aspect of its output quad, centred on the current rect's
+ *  centre (clamped to the canvas). Pixel-perfect for LED pixelmaps. */
+export function matchOutputShape(surface: MapSurface): MapSurface {
+  const c = surface.corners
+  const outW = Math.hypot(c[1].x - c[0].x, c[1].y - c[0].y)
+  const outH = Math.hypot(c[3].x - c[0].x, c[3].y - c[0].y)
+  if (outW <= 0 || outH <= 0) return surface
+  const outAspect = outW / outH
+  const r = surface.inputRect
+  const cx = r.x + r.w / 2
+  const cy = r.y + r.h / 2
+  // Keep the larger dimension, shrink the other to match the aspect.
+  let w = r.w
+  let h = r.h
+  if (w / h > outAspect) w = h * outAspect
+  else h = w / outAspect
+  const x = Math.min(1 - w, Math.max(0, cx - w / 2))
+  const y = Math.min(1 - h, Math.max(0, cy - h / 2))
+  return { ...surface, inputRect: { x, y, w, h } }
 }
 
 /* ---------------- tape library ---------------- */

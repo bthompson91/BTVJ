@@ -31,7 +31,7 @@ export type VisualState = {
   // ---- v0.3: A/B decks ----
   /** Two decks, [A, B]. When present the output window renders the
    *  crossfaded mix of these instead of the legacy single shader above. */
-  decks?: [import('./decks').DeckState, import('./decks').DeckState]
+  decks?: [import('./decks').DeckState, import('./decks').DeckState, import('./decks').DeckState, import('./decks').DeckState]
   /** Crossfader: 0 = deck A only, 1 = deck B only. */
   crossfade?: number
   /** Text overlay on the output (and preview). */
@@ -39,10 +39,18 @@ export type VisualState = {
   /** v0.5: projection mapping state (surfaces, masks, test
    *  pattern). The output window renders the same warp. */
   mapping?: import('./mapping').MappingState
+  /** v0.6: custom canvas (render size + fit mode) — the output
+   *  window renders at this size, not at its window size. */
+  canvas?: import('./canvas').CanvasState
+  /** v0.6: per-layer transition progress 0..1 (1 = fully in). */
+  transitions?: import('./transitions').TransitionRuntime[]
+  /** v0.6 Phase 2: master pedal chain — applied to the whole
+   *  composite after COMP_FRAG, before present (both windows). */
+  masterPedals?: import('./pedals').PedalInstance[]
   /** Per-deck video clock (seconds) for clip sync in the output window. */
-  videoTimes?: [number, number]
+  videoTimes?: [number, number, number, number]
   /** Per-deck clip playing state. */
-  videoPlaying?: [boolean, boolean]
+  videoPlaying?: [boolean, boolean, boolean, boolean]
 }
 
 export const DEFAULT_PARAMS: Params = {

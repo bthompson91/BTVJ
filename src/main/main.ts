@@ -70,6 +70,7 @@ function listInstalledShaders(): InstalledShaderMeta[] {
 
 let controlWindow: BrowserWindow | null = null
 let outputWindow: BrowserWindow | null = null
+let outputWindow2: BrowserWindow | null = null
 let outputDisplayId: number | null = null
 
 const isDev = !!process.env.VITE_DEV_SERVER_URL
@@ -158,6 +159,57 @@ function outputState() {
   }
 }
 
+/** v0.6 second output: a windowed window at exact canvas pixels
+ *  (e.g. 1366x336), fed the same VisualState as the main output.
+ *  Windowed, not fullscreen — a true custom raster needs an OS/GPU
+ *  custom resolution; this is the window at that size inside a
+ *  standard raster, for the LED processor to crop.
+ *  v0.6 Phase 2: optional displayId puts the window on a chosen
+ *  display (top-left of that display's bounds). */
+function createOutputWindow2(width?: number, height?: number, displayId?: number) {
+  const w = Math.max(64, Math.min(8192, Math.floor(width ?? 1920)))
+  const h = Math.max(64, Math.min(8192, Math.floor(height ?? 1080)))
+  const display = displayId
+    ? screen.getAllDisplays().find((d) => d.id === displayId)
+    : undefined
+  const x = display ? display.bounds.x : undefined
+  const y = display ? display.bounds.y : undefined
+  if (outputWindow2 && !outputWindow2.isDestroyed()) {
+    outputWindow2.setSize(w, h)
+    if (x !== undefined && y !== undefined) outputWindow2.setPosition(x, y)
+    outputWindow2.show()
+    return outputWindow2
+  }
+  outputWindow2 = new BrowserWindow({
+    x,
+    y,
+    width: w,
+    height: h,
+    frame: true,
+    backgroundColor: '#000000',
+    title: `BTVJ — Output 2 (${w}x${h})`,
+    webPreferences: {
+      preload: path.join(__dirname, '..', 'preload', 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  })
+  loadRenderer(outputWindow2, 'output')
+  outputWindow2.on('closed', () => {
+    outputWindow2 = null
+  })
+  return outputWindow2
+}
+
+function output2State() {
+  return {
+    visible: !!outputWindow2 && outputWindow2.isVisible(),
+    fullscreen: false,
+    displayId: outputDisplayId,
+    displayCount: screen.getAllDisplays().length,
+  }
+}
+
 function broadcastOutputState() {
   controlWindow?.webContents.send('btvj:output-state', outputState())
 }
@@ -193,6 +245,14 @@ app.whenReady().then(() => {
     return outputState()
   })
   ipcMain.handle('btvj:get-output-state', () => outputState())
+  ipcMain.handle('btvj:show-output-2', (_e, opts?: { width?: number; height?: number; displayId?: number }) => {
+    createOutputWindow2(opts?.width, opts?.height, opts?.displayId)
+    return output2State()
+  })
+  ipcMain.handle('btvj:hide-output-2', () => {
+    outputWindow2?.hide()
+    return output2State()
+  })
 
   // --- Visual state relay: control window -> output window ---
   // The control window owns the params + audio analysis; it sends a
@@ -200,6 +260,9 @@ app.whenReady().then(() => {
   ipcMain.on('btvj:visual-state', (_e, state) => {
     if (outputWindow && !outputWindow.isDestroyed()) {
       outputWindow.webContents.send('btvj:visual-state', state)
+    }
+    if (outputWindow2 && !outputWindow2.isDestroyed()) {
+      outputWindow2.webContents.send('btvj:visual-state', state)
     }
   })
 
@@ -256,6 +319,35 @@ app.whenReady().then(() => {
     ensureShadersDir()
     fs.writeFileSync(path.join(shadersDir(), file), source, 'utf8')
     return metaFor(file, source)
+  })
+
+  // --- Lyric files + media manager (v0.6 Phase 2) ---
+  ipcMain.handle('btvj:pick-text-file', async () => {
+    const res = await dialog.showOpenDialog({
+      properties: ['openFile'],
+      filters: [
+        { name: 'Lyrics / subtitles', extensions: ['txt', 'srt'] },
+        { name: 'All files', extensions: ['*'] },
+      ],
+    })
+    if (res.canceled || res.filePaths.length === 0) return null
+    const file = res.filePaths[0]
+    return { path: file, name: path.basename(file), content: fs.readFileSync(file, 'utf8') }
+  })
+  ipcMain.handle('btvj:read-text-file', (_e, filePath: string) => {
+    // Re-read for the lyric player's live reload. Plain read —
+    // no watcher is wired; the renderer polls this while live
+    // reload is on.
+    if (typeof filePath !== 'string' || !filePath) throw new Error('No file path.')
+    return fs.readFileSync(filePath, 'utf8')
+  })
+  ipcMain.handle('btvj:check-file', (_e, filePath: string) => {
+    if (typeof filePath !== 'string' || !filePath) return false
+    try {
+      return fs.existsSync(filePath)
+    } catch {
+      return false
+    }
   })
 
   // --- Video clips + recording (v0.3) ---

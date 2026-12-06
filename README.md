@@ -645,6 +645,148 @@ Chromatic Aberration (was purple) is now cyan, Hue/Saturation
 Scanlines (near-black green) are shade-distinct from the vivid
 Overdrive green and are unchanged.
 
+## v0.6 — Resolume / Arkaos gaps, all of them
+
+Built from the Resolume Arena/Avenue + Arkaos GrandVJ/MediaMaster
+research (report: `~/workspace/research_notes/resolume-arkaos-btvj-features-20261206-0020/report.md`).
+Every gap in that report marked as fitting BTVJ, in the report's
+roadmap order. Still quirky, still not a Resolume clone — the new
+stuff is in BTVJ's own language (tapes, pedals, FX Lab, teleprompter).
+
+### Phase 1 — custom canvas / LED walls (the big one)
+
+- **Custom canvas:** a per-show canvas W×H separate from the
+  1920×1080 control UI (`src/renderer/canvas.ts`, `btvj.canvas`).
+  Presets: 1920×1080, 1366×336, 832×256, 2560×896, 3840×1080,
+  5760×1080, 1080×1920 portrait, Custom. The composition
+  framebuffer renders at canvas size (`VisualRenderer.setRenderSize`);
+  the screen buffer stays at display size. GPU warning above 4096px
+  in either dimension or above ~8 MP; per-layer render-res reduction
+  (0.5 / 0.75 / 1.0) is the escape hatch.
+- **Fit mode, explicit:** Fit (letterbox, default) / Fill (crop) /
+  Stretch (with a ⚠ warning) / 1:1 Top-Left Crop (the
+  LED-processor mode — render canvas, place top-left, let the
+  sending card crop). Never silent stretch — that's how circles
+  become pancakes.
+- **Preview respects aspect:** the preview letterboxes to the canvas
+  aspect with the canvas dimensions overlaid, never stretched; deck
+  thumbnails likewise. Test patterns render at canvas resolution
+  with pixel counts and a 1px border; text overlay scales with
+  canvas height.
+- **Output window control:** display choice, fullscreen vs
+  windowed-at-exact-pixels (e.g. a 1366×336 window), actual output
+  raster shown in Settings. BTVJ cannot create a display mode, like
+  Resolume — a true custom raster needs an OS/GPU custom resolution
+  or the LED processor's crop, and the UI says so.
+- **Surface input-rect + output-rect:** each mapping surface now
+  has an input rect (which part of the canvas it samples, numeric
+  X/Y/W/H, rotation 0/90/270) as well as its corner-pinned output
+  quad. **Match Output Shape** sets the input rect to match the
+  surface's output aspect, for pixel-perfect pixelmaps. Per-surface
+  Fit (stretch/fill/fit) in Settings → Mapping, default stretch so
+  existing mappings look identical.
+- **Panel-grid helper:** panel px, panels across/down, gap, dead
+  tiles → one surface per live panel, input rects per panel; also
+  sets the canvas to the wall's total size.
+- **Second output:** a real second window (`main.ts`,
+  `showOutput2`), windowed at exact canvas pixels, fed the same
+  VisualState, with a display picker in Settings → Canvas. NDI/Spout
+  second output is NOT done — the NDI helper is still the v0.5 stub.
+
+### Phase 1 — multi-layer compositing, transitions, generators
+
+- **4 layers:** the deck pipeline generalised from 2 slots to 4
+  (A, B, C, D). A/B keep the crossfader; C/D are overlay layers.
+  Old 2-deck saves/scenes migrate by padding C/D as fresh builtin
+  layers, so old looks are preserved for A/B.
+- **Blend modes per layer** (new COMP_FRAG composite pass): Add
+  (default), Multiply, Screen, Lighten, Darken, Difference, Luma
+  Key, Alpha, 50Add. Per-layer solo / bypass / eject, opacity.
+- **Transitions as objects** (`src/renderer/transitions.ts`): 8
+  parameterised transitions — Fade, Wipe, Blinds, Mask, Distortion,
+  Pixelate, Slide, Swipe — each with params + fade time, firing on
+  source change or scene fire, plus a per-layer Fire button.
+  MIDI-learnable (`transition:<layer>`).
+- **Generative sources** (`src/renderer/generators.ts`): 11
+  file-free sources per layer — Lines, Line Scape, MetaBalls,
+  Spiral, Checkerboard, Gradient, Grid, Rings, Sine Wave, Static,
+  Solid Colour — one GEN_FRAG shader, speed/density/hue sliders,
+  sound-reactive, through pedals like any deck source. Line Scape
+  and MetaBalls are approximations.
+
+### Phase 2 — transport, animation, preview, presets, lyrics
+
+All Phase 2 panels live in a third view, **🎛 FX Lab** (header
+button, next to Settings; Undo sits beside it). The performance
+grid is untouched, so the 720p fit is preserved.
+
+- **Clip transport:** per-layer cue points (named marks on a tape
+  counter, max 16), in/out trim, play modes loop / bounce /
+  play-once / play-once-and-hold, BeatLoopr 1/2/4 beats on the tap
+  BPM clock, random-position jump. Bounce is honest frame-stepped
+  reverse — HTML video can't play backwards, and the UI says so.
+  Transport runs in the control window; the output follows via the
+  0.5 s-drift seek sync.
+- **Parameter animation** (`src/renderer/animation.ts`): anim links
+  (sine/triangle/square/saw/stepped-random, Hz or per-beat,
+  loop/ping-pong/one-shot) onto any global param, crossfade, layer
+  opacity, pedal knob, or ISF input. **Dashboard:** 4 macro dials,
+  each linking up to 8 params with per-link amounts, MIDI-learnable.
+  **Clip Position:** a param follows a layer's clip playhead.
+  Applied per frame only — knobs never move, nothing is written
+  over your settings.
+- **Per-parameter FFT:** band (bass/mid/treble/level) → any
+  animation target, amount −1..1, in the FX Lab.
+- **Preview-before-live:** a Cue monitor canvas renders the cued
+  layer solo, never on output (🎧 Cue toggle per Layer card).
+  **Browser Preview:** a 👁 Preview button on installed-shader
+  rows renders that shader in the Library panel, on selection only
+  (316 live thumbnails would melt the GPU).
+- **Effect presets + master scope:** save any layer's chain as a
+  named preset (`btvj.pedalPresets`, max 64), fire it onto any layer
+  as an "effect clip". A **master pedal chain** (up to 8 pedals,
+  full PedalRow UI + MIDI learn) is applied to the whole composite
+  after COMP_FRAG, before present, on both output windows.
+- **Colour palette + eyedropper** (`src/renderer/palette.ts`):
+  a 6-colour palette that steps on the beat and can drive the hue;
+  arm the eyedropper and click the preview to steal a colour off
+  the picture. Cycle + drives-hue are OFF by default — the palette
+  never hijacks the hue until you turn it on.
+- **Lyric Player** (teleprompter tape): load a .txt/.srt file,
+  Next/Previous/Reset, click any line to jump, optional
+  auto-advance, current line becomes the text overlay. Live reload
+  re-reads the file every 2 s (polling, not `fs.watch`).
+- **Undo + Media Manager + converter:** Ctrl+Z / Undo button,
+  JSON snapshot stack (cap 50, session-only, discrete actions
+  only — sliders aren't snapshotted). Media Manager lists every
+  clip with its path, a ⚠ MISSING badge, and Relink. The converter
+  re-encodes a clip to .webm via video → canvas → MediaRecorder
+  (real-time, video-only, WebM-only — no ffmpeg bundled).
+
+### v0.6 limits, stated honestly
+
+- Real LED wall / projector / second monitor / MIDI hardware is
+  **unverified in the sandbox** — everything above is verified by
+  typecheck, build, Electron smoke launch and screenshots only.
+  The fit maths, master post pass, panel-grid math and Match Output
+  Shape are code-checked, not live-tested against a wall.
+- Sandbox GPU is SwiftShader (software): one frame at 1920×1080
+  with 4 layers takes ~13 s. On a real GPU this is trivial, but
+  frame rate on a real machine at 4 layers / large canvas is
+  unverified — the per-layer ½-res and global ½-res settings are
+  the escape hatch.
+- DJ-sync via TrackDJ / ProDJLink (report gap 14) is deferred —
+  noted as "maybe later", not built.
+- Deliberately NOT built (out of scope, per the report): DMX /
+  Art-Net / Kling-Net pixel out, SMPTE, multi-server
+  Remote Player / MediaHub, HDR LED-processor modes, MA-Net / GDTF /
+  MSEX / CITP, capture-card out, 8K/16K scale. Also still NOT
+  approved: Ableton Link, Art-Net/DMX out, phone remote.
+- Converter never ran on a real clip in the sandbox (none there);
+  lyrics load, relink, MIDI transition learn and the FX Lab panels
+  haven't been clicked through live (the Lab JSX executed
+  hidden-mounted with no errors). Undo is session-only.
+
 ## What works / what is stubbed
 
 | Feature | v0.2 status |
@@ -656,8 +798,8 @@ Overdrive green and are unchanged.
 | MIDI input list, MIDI Learn, CC → parameter, saved mappings, last-message display | Works (needs a MIDI device; Web MIDI). Learn also covers ISF inputs and pedal knobs/wet. |
 | Ghost Arcade library browser + Install | Works (needs network to fetch the catalog; offline shows a retry). Catalog provides no thumbnails. |
 | ISF loader (float/bool/color/point2D/event/audio inputs) | Works. Verified against real Ghost Arcade shaders (see below). Generator shaders only; no image inputs, no Shadertoy, no multi-pass. |
-| Pedalboard (18 pedals: 8 audio DSP + 10 video FX, reorder, bypass, wet/dry, MIDI Learn) | Works. GLSL post pass + JS compressor envelope. Per deck, max 8 in the chain. |
-| A/B decks + crossfader (MIDI-learnable) | Works. Two shader/clip/camera decks, per-deck pedals, mix preview + thumbnails. |
+| Pedalboard (18 pedals: 8 audio DSP + 10 video FX, reorder, bypass, wet/dry, MIDI Learn) | Works. GLSL post pass + JS compressor envelope. Per layer, max 8 in the chain; plus a master chain (v0.6) and named presets. |
+| A/B decks + crossfader (MIDI-learnable) | Works. Now 4 layers (A/B crossfader + C/D overlay), per-layer blend modes, transitions, generators, cue/in-out/BeatLoopr transport (v0.6). |
 | Scenes / cue list + autopilot | Works. Save/fire/prev/next, MIDI note + CC learn, autopilot every N bars at tap BPM. |
 | Tap BPM | Works. Median of last taps; overrides mic beat; back to audio. No Ableton Link. |
 | Video clips + live camera | Works in code; clip/camera need real files and a real camera to verify (see below). |
@@ -698,15 +840,25 @@ btvj/
 │   ├── preload/preload.ts  # contextBridge: window.btvj
 │   └── renderer/           # React control UI + output view
 │       ├── App.tsx         # control + output views, decks, scenes, wiring
-│       ├── visuals.ts      # WebGL2 shaders, video decks, pedal post, mix pass
+│       ├── visuals.ts      # WebGL2 shaders, video decks, pedal post, composite, map pass
 │       ├── isf.ts          # ISF parser + WebGL2 ES 3.00 adapter
 │       ├── pedals.ts       # pedal defs, knobs, JS compressor envelope
+│       ├── pedalPresets.ts # named pedal-chain presets (v0.6)
 │       ├── decks.ts        # deck configs, scenes, overlay, persistence
 │       ├── tempo.ts        # tap BPM clock
 │       ├── video.ts        # clip/camera video elements per deck
 │       ├── recording.ts    # MediaRecorder mix capture -> .webm
 │       ├── shaderLibrary.ts# Ghost Arcade catalog fetch
 │       ├── audio.ts        # mic AnalyserNode hook
-│       └── midi.ts         # Web MIDI + MIDI Learn (CC + note-on) hook
+│       ├── midi.ts         # Web MIDI + MIDI Learn (CC + note-on) hook
+│       ├── canvas.ts       # custom canvas / LED wall sizes + fit modes (v0.6)
+│       ├── mapping.ts      # projection mapping: homography, surfaces, masks, tapes
+│       ├── generators.ts   # built-in generative sources (v0.6)
+│       ├── transitions.ts  # parameterised transitions (v0.6)
+│       ├── animation.ts    # Timeline/envelope/Dashboard/FFT animation (v0.6)
+│       ├── palette.ts      # colour palette + eyedropper (v0.6)
+│       ├── lyrics.ts       # Lyric Player .txt/.srt (v0.6)
+│       ├── undo.ts         # undo snapshot stack (v0.6)
+│       └── convert.ts      # clip -> .webm converter (v0.6)
 └── crates/ndi-bridge/      # Rust helper stub (Cargo.toml, src/main.rs)
 ```

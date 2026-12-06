@@ -14,6 +14,9 @@ import {
   type IsfShader,
   type IsfValue,
 } from './isf'
+import { fitRect, type CanvasState, type FitMode } from './canvas'
+import { generatorMode, type GeneratorId, type GeneratorParams } from './generators'
+
 
 // Raw WebGL2 fullscreen-quad GLSL visuals. No Three.js dependency.
 //
@@ -314,6 +317,231 @@ void main() {
 }
 `
 
+
+// Generative sources (v0.6): one program, mode uniform. Sound-reactive
+// where sensible — bass pumps scale, beat flashes, treble shifts hue.
+const GEN_FRAG = `#version 300 es
+precision highp float;
+out vec4 outColor;
+uniform float u_time;
+uniform float u_speed;
+uniform float u_density;
+uniform float u_hue;
+uniform float u_bass;
+uniform float u_mid;
+uniform float u_treble;
+uniform float u_beat;
+uniform vec2 u_res;
+uniform int u_mode;
+vec3 hsv2rgb(vec3 c) {
+  vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+  vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+  return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+}
+float hash21(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+float noise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = hash21(i);
+  float b = hash21(i + vec2(1.0, 0.0));
+  float c = hash21(i + vec2(0.0, 1.0));
+  float d = hash21(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_res;
+  vec2 p = (gl_FragCoord.xy - 0.5 * u_res) / u_res.y;
+  float t = u_time * u_speed;
+  float r = length(p);
+  float a = atan(p.y, p.x);
+  float hue = fract(u_hue + u_treble * 0.2);
+  vec3 col = vec3(0.0);
+  if (u_mode == 0) {
+    // Lines: moving scanlines.
+    float n = 6.0 * u_density;
+    float v = 0.5 + 0.5 * sin((uv.y * n + t * 0.8) * 6.2831);
+    col = hsv2rgb(vec3(hue, 0.8, v * (0.4 + u_bass * 0.6)));
+  } else if (u_mode == 1) {
+    // Line Scape: animated noise lines.
+    float lines = 24.0 * u_density;
+    float y = uv.y + (noise(vec2(uv.x * 4.0, t * 0.3)) - 0.5) * 0.35;
+    float v = smoothstep(0.02, 0.0, abs(fract(y * lines) - 0.5) - 0.42);
+    col = hsv2rgb(vec3(fract(hue + uv.x * 0.3), 0.85, v * (0.5 + u_beat * 0.5)));
+  } else if (u_mode == 2) {
+    // MetaBalls: 4 blobs.
+    float f = 0.0;
+    for (int i = 0; i < 4; i++) {
+      float fi = float(i);
+      vec2 c = vec2(sin(t * 0.7 + fi * 1.7) * 0.35, cos(t * 0.5 + fi * 2.3) * 0.3);
+      f += 0.02 / (length(p - c) + 0.02);
+    }
+    float v = smoothstep(0.8, 1.6, f);
+    col = hsv2rgb(vec3(fract(hue + f * 0.05), 0.9, v));
+  } else if (u_mode == 3) {
+    // Spiral.
+    float turns = 3.0 * u_density;
+    float v = 0.5 + 0.5 * sin(a * turns + r * 18.0 - t * 2.0 + u_beat * 3.0);
+    v *= 1.0 - smoothstep(0.1, 0.9, r);
+    col = hsv2rgb(vec3(fract(hue + r * 0.4), 0.85, v));
+  } else if (u_mode == 4) {
+    // Checkerboard, scrolling on the beat.
+    vec2 g = floor((uv + vec2(t * 0.05 * u_beat, 0.0)) * vec2(8.0 * u_density, 8.0 * u_density * u_res.y / u_res.x));
+    float chk = mod(g.x + g.y, 2.0);
+    col = mix(vec3(0.05), hsv2rgb(vec3(hue, 0.7, 0.9)), chk);
+  } else if (u_mode == 5) {
+    // Gradient wash.
+    vec3 c1 = hsv2rgb(vec3(hue, 0.8, 0.9));
+    vec3 c2 = hsv2rgb(vec3(fract(hue + 0.45), 0.8, 0.7));
+    float m = 0.5 + 0.5 * sin(uv.x * 3.14159 + t * 0.4 + uv.y * 1.5);
+    col = mix(c1, c2, m);
+  } else if (u_mode == 6) {
+    // Grid.
+    vec2 g = abs(fract(uv * vec2(12.0 * u_density, 12.0 * u_density * u_res.y / u_res.x)) - 0.5);
+    float line = step(0.46, max(g.x, g.y));
+    col = hsv2rgb(vec3(hue, 0.6, 0.15 + line * 0.8));
+  } else if (u_mode == 7) {
+    // Rings pulsing out.
+    float v = 0.5 + 0.5 * sin(r * 24.0 * u_density - t * 3.0 - u_beat * 4.0);
+    v *= 1.0 - smoothstep(0.4, 1.0, r);
+    col = hsv2rgb(vec3(fract(hue + r * 0.3), 0.85, v));
+  } else if (u_mode == 8) {
+    // Sine Wave ribbons.
+    float v = 0.0;
+    for (int i = 0; i < 3; i++) {
+      float fi = float(i);
+      float y = 0.5 + 0.18 * sin(uv.x * 6.0 * u_density + t * 1.5 + fi * 2.1 + u_bass * 2.0);
+      v += 0.35 * (1.0 - smoothstep(0.0, 0.03 + 0.02 * u_mid, abs(uv.y - y)));
+    }
+    col = hsv2rgb(vec3(fract(hue + uv.x * 0.2), 0.8, clamp(v, 0.0, 1.0)));
+  } else if (u_mode == 9) {
+    // Static: TV noise.
+    float n = hash21(uv * u_res + fract(t * 60.0));
+    col = vec3(n);
+  } else {
+    // Solid Colour.
+    col = hsv2rgb(vec3(u_hue, 0.85, 0.9));
+  }
+  outColor = vec4(col, 1.0);
+}
+`
+
+// Composite pass (v0.6): 4 layers, per-layer blend mode, opacity,
+// solo/bypass and a per-layer transition (reveal/warp/pixelate).
+// Layer 0 is the base; A/B crossfade is folded into layer
+// opacities by the caller (A *= 1-xfade, B *= xfade).
+const COMP_FRAG = `#version 300 es
+precision highp float;
+out vec4 outColor;
+uniform sampler2D u_tex[4];
+uniform int u_blend[4];
+uniform float u_op[4];
+uniform int u_transType[4];
+uniform float u_transProg[4];
+uniform float u_transP0[4];
+uniform float u_transP1[4];
+uniform vec2 u_res;
+vec3 blendMode(vec3 base, vec3 src, int mode, float op) {
+  if (mode == 1) return mix(base, base * src, op); // multiply
+  if (mode == 2) return mix(base, 1.0 - (1.0 - base) * (1.0 - src), op); // screen
+  if (mode == 3) return mix(base, max(base, src), op); // lighten
+  if (mode == 4) return mix(base, min(base, src), op); // darken
+  if (mode == 5) return mix(base, abs(base - src), op); // difference
+  if (mode == 6) { // luma key: bright parts of the layer show
+    float l = dot(src, vec3(0.2126, 0.7152, 0.0722));
+    return mix(base, src, op * smoothstep(0.08, 0.5, l));
+  }
+  if (mode == 7) return mix(base, src, op); // alpha (normal over)
+  if (mode == 8) return mix(base, base * 0.5 + src * 0.5, op); // 50Add
+  return base + src * op; // 0 add (default)
+}
+// Transition transform for one layer: returns the sampling UV and
+// writes the reveal alpha. Pure maths — no sampler here, so the
+// caller can sample each texture with a constant index (some GL
+// drivers reject sampler arrays indexed by a loop variable).
+vec2 transUv(vec2 uv, int tt, float prog, float p0, float p1, out float tAlpha) {
+  tAlpha = 1.0;
+  vec2 tuv = uv;
+  if (prog >= 1.0) return tuv;
+  if (tt == 0) {
+    tAlpha = prog; // fade
+  } else if (tt == 1) {
+    float edge = mix(prog, 1.0 - prog, step(0.5, p0));
+    if (uv.x > edge) tAlpha = 0.0;
+  } else if (tt == 2) {
+    float slats = max(2.0, p0);
+    if (fract(uv.y * slats) > prog) tAlpha = 0.0;
+  } else if (tt == 3) {
+    float d = p0 > 0.5
+      ? max(abs(uv.x - 0.5), abs(uv.y - 0.5)) * 2.0
+      : length((uv - 0.5) * vec2(u_res.x / u_res.y, 1.0)) * 2.0;
+    tAlpha = 1.0 - smoothstep(prog - p1, prog, d);
+  } else if (tt == 4) {
+    float k = (1.0 - prog) * p0 * 0.6;
+    vec2 cc = uv - 0.5;
+    tuv = uv + cc * dot(cc, cc) * k * 8.0;
+  } else if (tt == 5) {
+    float blocks = mix(p0, 256.0, prog);
+    tuv = (floor(uv * blocks) + 0.5) / blocks;
+  } else if (tt == 6) {
+    vec2 off = p0 < 0.5 ? vec2(1.0 - prog, 0.0)
+      : p0 < 1.5 ? vec2(prog - 1.0, 0.0)
+      : p0 < 2.5 ? vec2(0.0, 1.0 - prog)
+      : vec2(0.0, prog - 1.0);
+    tuv = uv + off;
+    if (tuv.x < 0.0 || tuv.x > 1.0 || tuv.y < 0.0 || tuv.y > 1.0) tAlpha = 0.0;
+  } else if (tt == 7) {
+    float diag = (uv.x + uv.y * p0) / (1.0 + p0);
+    tAlpha = smoothstep(prog - 0.15, prog, diag);
+  }
+  return tuv;
+}
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_res;
+  float a0, a1, a2, a3;
+  vec2 t0 = transUv(uv, u_transType[0], u_transProg[0], u_transP0[0], u_transP1[0], a0);
+  vec2 t1 = transUv(uv, u_transType[1], u_transProg[1], u_transP0[1], u_transP1[1], a1);
+  vec2 t2 = transUv(uv, u_transType[2], u_transProg[2], u_transP0[2], u_transP1[2], a2);
+  vec2 t3 = transUv(uv, u_transType[3], u_transProg[3], u_transP0[3], u_transP1[3], a3);
+  // Constant-index sampling (see note above).
+  vec3 cols[4];
+  cols[0] = texture(u_tex[0], clamp(t0, 0.0, 1.0)).rgb;
+  cols[1] = texture(u_tex[1], clamp(t1, 0.0, 1.0)).rgb;
+  cols[2] = texture(u_tex[2], clamp(t2, 0.0, 1.0)).rgb;
+  cols[3] = texture(u_tex[3], clamp(t3, 0.0, 1.0)).rgb;
+  float alphas[4];
+  alphas[0] = a0; alphas[1] = a1; alphas[2] = a2; alphas[3] = a3;
+  vec3 acc = vec3(0.0);
+  for (int i = 0; i < 4; i++) {
+    float op = u_op[i];
+    if (op <= 0.0) continue;
+    float effOp = op * alphas[i];
+    if (i == 0) acc = cols[i] * effOp;
+    else acc = blendMode(acc, cols[i], u_blend[i], effOp);
+  }
+  outColor = vec4(acc, 1.0);
+}
+`
+
+// Fit-mode blit (v0.6): draw the canvas-size mix texture into the
+// screen buffer at the fit rect (viewport set by the caller).
+const BLIT_FRAG = `#version 300 es
+precision highp float;
+out vec4 outColor;
+uniform sampler2D u_tex;
+uniform vec4 u_view; // x, y, w, h of the drawn quad in buffer px
+void main() {
+  vec2 uv = (gl_FragCoord.xy - u_view.xy) / u_view.zw;
+  // Flip Y: the mix texture is upright in GL, the viewport origin is
+  // bottom-left, so the quad's top row is the texture's top row.
+  outColor = texture(u_tex, vec2(uv.x, uv.y));
+}
+`
+
 // Mix pass: crossfade between the two post-processed decks.
 const MIX_FRAG = `#version 300 es
 precision highp float;
@@ -360,6 +588,12 @@ uniform float u_gamma;
 uniform int u_testPattern;  // 0 off, 1 grid, 2 checker, 3 crosshair
 uniform float u_curl;
 uniform vec4 u_blend;       // left, right, top, bottom widths
+uniform vec4 u_inputRect;   // v0.6: which part of the canvas to sample
+uniform int u_rotation;     // v0.6: input rotation 0 / 90 / 270
+uniform vec2 u_canvasRes;   // v0.6: canvas size, for the 1px test border
+uniform int u_fitMode;      // v0.6 Phase 2: 0 stretch, 1 fill, 2 fit
+uniform float u_quadAspect; // output quad w/h in pixels (corner bbox)
+uniform float u_inputAspect; // sampled input w/h in pixels (rotation-aware)
 
 const vec3 LUM = vec3(0.2126, 0.7152, 0.0722);
 
@@ -434,13 +668,42 @@ void main() {
   vec3 s = inverse(u_homo) * vec3(dest, 1.0);
   vec2 uv = s.xy / s.z;
   if (s.z < 0.0001 || uv.x < -0.02 || uv.x > 1.02 || uv.y < -0.02 || uv.y > 1.02) discard;
+  // v0.6 Phase 2 per-surface fit: how the input rect meets the quad.
+  // Stretch (0) is the old behaviour — warp to the quad. Fill (1)
+  // crops the input so it covers the quad with no distortion. Fit
+  // (2) shows the whole input, letterboxed (outside = discard, and
+  // the canvas was cleared black, so the bars stay black).
+  if (u_fitMode == 1) {
+    if (u_inputAspect > u_quadAspect) {
+      uv.x = 0.5 + (uv.x - 0.5) * (u_quadAspect / u_inputAspect);
+    } else {
+      uv.y = 0.5 + (uv.y - 0.5) * (u_inputAspect / u_quadAspect);
+    }
+  } else if (u_fitMode == 2) {
+    if (u_inputAspect > u_quadAspect) {
+      uv.y = 0.5 + (uv.y - 0.5) * (u_inputAspect / u_quadAspect);
+    } else {
+      uv.x = 0.5 + (uv.x - 0.5) * (u_quadAspect / u_inputAspect);
+    }
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) discard;
+  }
+  // v0.6 input rect + rotation: sample a sub-rectangle of the canvas.
+  if (u_rotation == 90) uv = vec2(1.0 - uv.y, uv.x);
+  else if (u_rotation == 270) uv = vec2(uv.y, 1.0 - uv.x);
+  uv = u_inputRect.xy + uv * u_inputRect.zw;
   // CRT curl: barrel distortion on the source UV (PVM-style).
   if (u_curl > 0.001) {
     vec2 cc = uv - 0.5;
     uv = uv + cc * dot(cc, cc) * u_curl * 0.35;
   }
   vec3 col = texture(u_tex, uv).rgb;
-  if (u_testPattern > 0) col = testPattern(uv, col);
+  if (u_testPattern > 0) {
+    col = testPattern(uv, col);
+    // 1px border at canvas resolution, so a wall can be verified 1:1.
+    float bx = min(uv.x, 1.0 - uv.x) * u_canvasRes.x;
+    float by = min(uv.y, 1.0 - uv.y) * u_canvasRes.y;
+    if (min(bx, by) < 1.5) col = vec3(1.0);
+  }
 
   // Mask.
   float m = 1.0;
@@ -495,6 +758,8 @@ const MAP_UNIFORMS = [
   'u_maskPoly', 'u_maskPolyCount', 'u_maskFeather', 'u_maskInvert',
   'u_maskThreshold', 'u_maskSoft', 'u_brightness', 'u_gamma',
   'u_testPattern', 'u_curl', 'u_blend',
+  'u_inputRect', 'u_rotation', 'u_canvasRes',
+  'u_fitMode', 'u_quadAspect', 'u_inputAspect',
 ]
 
 const TEST_PATTERN_ID: Record<TestPattern, number> = {
@@ -504,9 +769,34 @@ const TEST_PATTERN_ID: Record<TestPattern, number> = {
   crosshair: 3,
 }
 
+export type LayerComposite = {
+  opacity: number
+  /** Blend mode id (0 Add … 8 50Add, see COMP_FRAG). */
+  blend: number
+  solo: boolean
+  bypassed: boolean
+  /** Transition GLSL mode + progress 0..1 (1 = fully in). */
+  transType: number
+  transProgress: number
+  transP0: number
+  transP1: number
+}
+
+export function defaultLayerComposite(opacity = 1): LayerComposite {
+  return {
+    opacity, blend: 0, solo: false, bypassed: false,
+    transType: 0, transProgress: 1, transP0: 0.5, transP1: 0.5,
+  }
+}
+
 export type DeckRenderInput = {
-  kind: 'shader' | 'clip' | 'camera'
+  kind: 'shader' | 'clip' | 'camera' | 'generator'
   shaderId: string
+  /** Generator id + params (kind 'generator' only). */
+  generatorId?: GeneratorId
+  genParams?: GeneratorParams
+  /** Per-layer render-res reduction (0.5 / 0.75 / 1.0). */
+  renderScale?: number
   /** Parsed ISF shader for this deck, or null for the built-in shader. */
   shader?: IsfShader | null
   values: Record<string, IsfValue>
@@ -533,27 +823,51 @@ export class VisualRenderer {
   private videoU: Record<string, WebGLUniformLocation | null> = {}
   private mixProg: WebGLProgram
   private mixU: Record<string, WebGLUniformLocation | null> = {}
+  private genProg: WebGLProgram
+  private genU: Record<string, WebGLUniformLocation | null> = {}
+  private compProg: WebGLProgram
+  private compU: Record<string, WebGLUniformLocation | null> = {}
+  private blitProg: WebGLProgram
+  private blitU: Record<string, WebGLUniformLocation | null> = {}
+  /** v0.6: explicit render-size override = the canvas size. When
+   *  set, the mix is rendered at canvas size, not at UI size. */
+  private renderOverride: { w: number; h: number } | null = null
+  private fitMode: FitMode = 'fit'
+  private canvasState: CanvasState | null = null
   private mapProg: WebGLProgram
   private mapU: Record<string, WebGLUniformLocation | null> = {}
   // v0.5 mapping: the mix rendered into its own texture, so each
   // surface can draw it warped.
   private mixTex: WebGLTexture | null = null
   private mixFbo: WebGLFramebuffer | null = null
+  /** v0.6 Phase 2 — master chain: the mix texture AFTER the master
+   *  pedals (or the raw mix when the master chain is empty). This
+   *  is what presentFit / presentMapped actually draw. Set by
+   *  runComposite (raw mix) and applyMasterPedals (mastered mix). */
+  private mixOutTex: WebGLTexture | null = null
+  private masterTex: (WebGLTexture | null)[] = [null, null]
+  private masterFbo: (WebGLFramebuffer | null)[] = [null, null]
+  private masterW = 0
+  private masterH = 0
+  private masterWrite = 0
   private isfCache = new Map<string, IsfProgram>()
   private lastTime = 0
   private frameIndex = 0
   private pedals: PedalInstance[] = []
 
-  // Per-deck targets: scene (deck output) + ping-pong feedback.
-  // Index 0 = deck A, 1 = deck B.
+  // Per-layer targets: scene (layer output) + ping-pong feedback.
+  // v0.6: 4 layers (A, B, C, D). Each layer renders at its own
+  // size (canvas size x that layer's renderScale).
   private targetW = 0
   private targetH = 0
-  private sceneTex: (WebGLTexture | null)[] = [null, null]
-  private sceneFbo: (WebGLFramebuffer | null)[] = [null, null]
-  private fbTex: (WebGLTexture | null)[][] = [[null, null], [null, null]]
-  private fbFbo: (WebGLFramebuffer | null)[][] = [[null, null], [null, null]]
-  private fbWrite = [0, 0]
-  private videoTex: (WebGLTexture | null)[] = [null, null]
+  private slotW = [0, 0, 0, 0]
+  private slotH = [0, 0, 0, 0]
+  private sceneTex: (WebGLTexture | null)[] = [null, null, null, null]
+  private sceneFbo: (WebGLFramebuffer | null)[] = [null, null, null, null]
+  private fbTex: (WebGLTexture | null)[][] = [[null, null], [null, null], [null, null], [null, null]]
+  private fbFbo: (WebGLFramebuffer | null)[][] = [[null, null], [null, null], [null, null], [null, null]]
+  private fbWrite = [0, 0, 0, 0]
+  private videoTex: (WebGLTexture | null)[] = [null, null, null, null]
 
   constructor(private canvas: HTMLCanvasElement) {
     const gl = canvas.getContext('webgl2', { antialias: false })
@@ -564,6 +878,9 @@ export class VisualRenderer {
     this.postProg = this.link(VERT, POST_FRAG)
     this.videoProg = this.link(VERT, VIDEO_FRAG)
     this.mixProg = this.link(VERT, MIX_FRAG)
+    this.genProg = this.link(VERT, GEN_FRAG)
+    this.compProg = this.link(VERT, COMP_FRAG)
+    this.blitProg = this.link(VERT, BLIT_FRAG)
     this.mapProg = this.link(VERT, MAP_FRAG)
     for (const name of BUILTIN_UNIFORMS) {
       this.builtinU[name] = gl.getUniformLocation(this.builtinProg, name)
@@ -660,41 +977,87 @@ export class VisualRenderer {
     return fbo
   }
 
-  private ensureTargets(w: number, h: number) {
-    if (w === this.targetW && h === this.targetH && this.sceneFbo[0]) return
+  /** v0.6: the mix texture is at the (canvas) render size. */
+  private ensureMix(w: number, h: number) {
+    if (w === this.targetW && h === this.targetH && this.mixFbo) return
     const gl = this.gl
-    const allTex = [...this.sceneTex, ...this.fbTex.flat(), ...this.videoTex, this.mixTex]
-    const allFbo = [...this.sceneFbo, ...this.fbFbo.flat(), this.mixFbo]
-    for (const tex of allTex) if (tex) gl.deleteTexture(tex)
-    for (const fbo of allFbo) if (fbo) gl.deleteFramebuffer(fbo)
+    if (this.mixTex) gl.deleteTexture(this.mixTex)
+    if (this.mixFbo) gl.deleteFramebuffer(this.mixFbo)
     this.targetW = w
     this.targetH = h
     this.mixTex = this.makeTexture(w, h)
     this.mixFbo = this.makeFbo(this.mixTex)
-    this.sceneTex = [this.makeTexture(w, h), this.makeTexture(w, h)]
-    this.sceneFbo = [this.makeFbo(this.sceneTex[0]!), this.makeFbo(this.sceneTex[1]!)]
-    this.fbTex = [
-      [this.makeTexture(w, h), this.makeTexture(w, h)],
-      [this.makeTexture(w, h), this.makeTexture(w, h)],
-    ]
-    this.fbFbo = [
-      [this.makeFbo(this.fbTex[0][0]!), this.makeFbo(this.fbTex[0][1]!)],
-      [this.makeFbo(this.fbTex[1][0]!), this.makeFbo(this.fbTex[1][1]!)],
-    ]
-    this.videoTex = [null, null]
-    // Start the feedback textures black so the delay pedal has
-    // nothing stale to trail on the first frames.
-    for (const row of this.fbFbo) {
-      for (const fbo of row) {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
-        gl.clearColor(0, 0, 0, 1)
-        gl.clear(gl.COLOR_BUFFER_BIT)
-      }
+  }
+
+  /** Per-layer targets at that layer's own (possibly reduced) size. */
+  private ensureSlot(slot: number, w: number, h: number) {
+    if (w === this.slotW[slot] && h === this.slotH[slot] && this.sceneFbo[slot]) return
+    const gl = this.gl
+    const texs = [this.sceneTex[slot], ...this.fbTex[slot]]
+    const fbos = [this.sceneFbo[slot], ...this.fbFbo[slot]]
+    for (const tex of texs) if (tex) gl.deleteTexture(tex)
+    for (const fbo of fbos) if (fbo) gl.deleteFramebuffer(fbo)
+    this.slotW[slot] = w
+    this.slotH[slot] = h
+    this.sceneTex[slot] = this.makeTexture(w, h)
+    this.sceneFbo[slot] = this.makeFbo(this.sceneTex[slot]!)
+    this.fbTex[slot] = [this.makeTexture(w, h), this.makeTexture(w, h)]
+    this.fbFbo[slot] = [this.makeFbo(this.fbTex[slot][0]!), this.makeFbo(this.fbTex[slot][1]!)]
+    for (const fbo of this.fbFbo[slot]) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
+      gl.clearColor(0, 0, 0, 1)
+      gl.clear(gl.COLOR_BUFFER_BIT)
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    this.videoTex[slot] = null
+  }
+
+  /** Backwards-compatible name: ensures the mix texture only. */
+  private ensureTargets(w: number, h: number) {
+    this.ensureMix(w, h)
+  }
+
+  /** v0.6: explicit render size (the canvas). The control UI stays
+   *  1920x1080-first; only the GL render size changes. */
+  setRenderSize(w: number | null, h: number | null) {
+    this.renderOverride =
+      w !== null && h !== null && w > 0 && h > 0 ? { w, h } : null
+  }
+
+  setFitMode(mode: FitMode) {
+    this.fitMode = mode
+  }
+
+  setCanvasState(c: CanvasState) {
+    this.canvasState = c
+    this.setRenderSize(c.width, c.height)
+    this.setFitMode(c.fitMode)
+  }
+
+  /** Current render size (canvas size when overridden). */
+  getRenderSize(): { w: number; h: number } {
+    return this.sizeCanvas()
   }
 
   private sizeCanvas(): { w: number; h: number } {
+    // Render size: the canvas size when overridden. The canvas
+    // element itself is NOT resized — its backing store is the
+    // screen size (screenSize), and only the offscreen mix/layer
+    // textures are canvas-size. That is what makes the fit-mode
+    // present (letterbox/crop/stretch) meaningful.
+    if (this.renderOverride) {
+      const { w, h } = this.renderOverride
+      this.ensureMix(w, h)
+      return { w, h }
+    }
+    const { w, h } = this.screenSize()
+    this.ensureMix(w, h)
+    return { w, h }
+  }
+
+  /** Screen buffer size: the canvas element's display size x DPR.
+   *  Resizes the backing store when it changes. */
+  private screenSize(): { w: number; h: number } {
     const dpr = Math.min(window.devicePixelRatio || 1, 2)
     const w = Math.max(2, Math.floor(this.canvas.clientWidth * dpr))
     const h = Math.max(2, Math.floor(this.canvas.clientHeight * dpr))
@@ -702,12 +1065,11 @@ export class VisualRenderer {
       this.canvas.width = w
       this.canvas.height = h
     }
-    this.ensureTargets(w, h)
     return { w, h }
   }
 
   /** Index of the deck's just-written post texture (for the mix pass). */
-  private freshIndex(slot: 0 | 1): number {
+  private freshIndex(slot: number): number {
     return 1 - this.fbWrite[slot]
   }
 
@@ -726,6 +1088,35 @@ export class VisualRenderer {
     gl.uniform1f(u.u_treble, audio.treble)
     gl.uniform1f(u.u_beat, audio.beat)
     gl.uniform2f(u.u_res, w, h)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+  }
+
+  private drawGenerator(
+    id: GeneratorId,
+    genParams: GeneratorParams,
+    audio: AudioLevels,
+    time: number,
+    w: number,
+    h: number,
+  ) {
+    const gl = this.gl
+    gl.useProgram(this.genProg)
+    if (!this.genU.u_mode) {
+      for (const name of ['u_time', 'u_speed', 'u_density', 'u_hue', 'u_bass', 'u_mid', 'u_treble', 'u_beat', 'u_res', 'u_mode']) {
+        this.genU[name] = gl.getUniformLocation(this.genProg, name)
+      }
+    }
+    const u = this.genU
+    gl.uniform1f(u.u_time, time)
+    gl.uniform1f(u.u_speed, genParams.speed)
+    gl.uniform1f(u.u_density, genParams.density)
+    gl.uniform1f(u.u_hue, genParams.hue)
+    gl.uniform1f(u.u_bass, audio.bass)
+    gl.uniform1f(u.u_mid, audio.mid)
+    gl.uniform1f(u.u_treble, audio.treble)
+    gl.uniform1f(u.u_beat, audio.beat)
+    gl.uniform2f(u.u_res, w, h)
+    gl.uniform1i(u.u_mode, generatorMode(id))
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
   }
 
@@ -797,7 +1188,7 @@ export class VisualRenderer {
   /** Draw the current video frame into the deck's scene texture.
    *  No usable frame yet (camera still starting, clip loading) —
    *  the scene stays black instead of erroring. */
-  private drawVideo(slot: 0 | 1, video: HTMLVideoElement, w: number, h: number) {
+  private drawVideo(slot: number, video: HTMLVideoElement, w: number, h: number) {
     const gl = this.gl
     if (video.readyState < 2 || video.videoWidth === 0) {
       gl.clearColor(0, 0, 0, 1)
@@ -837,10 +1228,32 @@ export class VisualRenderer {
 
   /** Pedalboard post pass for one deck: scene texture -> pedals ->
    *  that deck's feedback texture. */
-  private runPost(slot: 0 | 1, pedals: PedalInstance[], audio: AudioLevels, time: number, w: number, h: number) {
-    const gl = this.gl
+  private runPost(slot: number, pedals: PedalInstance[], audio: AudioLevels, time: number, w: number, h: number) {
     const read = this.fbWrite[slot] === 0 ? 1 : 0
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbFbo[slot][this.fbWrite[slot]])
+    this.runPostPass(
+      this.sceneTex[slot],
+      this.fbTex[slot][read],
+      this.fbFbo[slot][this.fbWrite[slot]],
+      pedals, audio, time, w, h,
+    )
+    this.fbWrite[slot] = read
+  }
+
+  /** The pedal post pass itself, over explicit textures: read the
+   *  scene, run the chain, write the framebuffer. Shared by the
+   *  per-deck pass above and the master pass below. */
+  private runPostPass(
+    sceneTex: WebGLTexture | null,
+    feedbackTex: WebGLTexture | null,
+    writeFbo: WebGLFramebuffer | null,
+    pedals: PedalInstance[],
+    audio: AudioLevels,
+    time: number,
+    w: number,
+    h: number,
+  ) {
+    const gl = this.gl
+    gl.bindFramebuffer(gl.FRAMEBUFFER, writeFbo)
     gl.viewport(0, 0, w, h)
     gl.useProgram(this.postProg)
     if (!this.postU.u_scene) {
@@ -851,10 +1264,10 @@ export class VisualRenderer {
       }
     }
     gl.activeTexture(gl.TEXTURE0)
-    gl.bindTexture(gl.TEXTURE_2D, this.sceneTex[slot])
+    gl.bindTexture(gl.TEXTURE_2D, sceneTex)
     gl.uniform1i(this.postU.u_scene, 0)
     gl.activeTexture(gl.TEXTURE1)
-    gl.bindTexture(gl.TEXTURE_2D, this.fbTex[slot][read])
+    gl.bindTexture(gl.TEXTURE_2D, feedbackTex)
     gl.uniform1i(this.postU.u_feedback, 1)
     gl.uniform1f(this.postU.u_time, time)
     gl.uniform2f(this.postU.u_res, w, h)
@@ -889,7 +1302,70 @@ export class VisualRenderer {
     gl.uniform1fv(this.postU.u_pedalP2, p2)
     gl.uniform1fv(this.postU.u_pedalP3, p3)
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-    this.fbWrite[slot] = read
+  }
+
+  /** v0.6 Phase 2 — master pedal chain: run the master pedals over
+   *  the composited mix texture (after COMP_FRAG, before present).
+   *  Call after renderCompositeToTexture and before presentFit /
+   *  presentMapped, every frame. Empty chain = a no-op (the raw
+   *  mix is presented). The feedback input is the previous
+   *  mastered frame, so feedback pedals (VHS etc.) work at master
+   *  scope too. */
+  applyMasterPedals(pedals: PedalInstance[], audio: AudioLevels, time: number) {
+    const { w, h } = this.sizeCanvas()
+    if (!this.mixTex || !this.mixFbo) {
+      this.mixOutTex = this.mixTex
+      return
+    }
+    if (!pedals || pedals.length === 0) {
+      this.mixOutTex = this.mixTex
+      return
+    }
+    if (w !== this.masterW || h !== this.masterH || !this.masterFbo[0]) {
+      const gl = this.gl
+      for (let i = 0; i < 2; i++) {
+        if (this.masterTex[i]) gl.deleteTexture(this.masterTex[i])
+        if (this.masterFbo[i]) gl.deleteFramebuffer(this.masterFbo[i])
+      }
+      this.masterW = w
+      this.masterH = h
+      this.masterTex = [this.makeTexture(w, h), this.makeTexture(w, h)]
+      this.masterFbo = [this.makeFbo(this.masterTex[0]!), this.makeFbo(this.masterTex[1]!)]
+      for (const fbo of this.masterFbo) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
+        gl.clearColor(0, 0, 0, 1)
+        gl.clear(gl.COLOR_BUFFER_BIT)
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    }
+    const write = this.masterWrite
+    const read = 1 - write
+    this.runPostPass(
+      this.mixTex,
+      this.masterTex[read],
+      this.masterFbo[write],
+      pedals, audio, time, w, h,
+    )
+    this.mixOutTex = this.masterTex[write]
+    this.masterWrite = read
+  }
+
+  /** Eyedropper (v0.6 Phase 2): read one pixel of the just-drawn
+   *  screen buffer. Call in the same JS task as the present, or
+   *  the buffer may already be cleared. nx/ny are 0..1 from the
+   *  top-left. Returns [r, g, b] 0..255, or null. */
+  readScreenPixel(nx: number, ny: number): [number, number, number] | null {
+    const gl = this.gl
+    const { w, h } = this.screenSize()
+    const px = new Uint8Array(4)
+    const x = Math.min(w - 1, Math.max(0, Math.floor(nx * w)))
+    const y = Math.min(h - 1, Math.max(0, Math.floor((1 - ny) * h)))
+    try {
+      gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px)
+    } catch {
+      return null
+    }
+    return [px[0], px[1], px[2]]
   }
 
   /**
@@ -897,62 +1373,161 @@ export class VisualRenderer {
    * Throws on ISF compile failure — the caller falls back to the
    * built-in shader for that deck.
    */
-  renderDeck(slot: 0 | 1, input: DeckRenderInput) {
+  renderDeck(slot: number, input: DeckRenderInput) {
     const gl = this.gl
     const { w, h } = this.sizeCanvas()
+    // Per-layer render-res reduction: this layer renders small and
+    // is composited up to canvas size (Resolume's layer W/H trick).
+    const scale = input.renderScale && input.renderScale > 0 && input.renderScale <= 1 ? input.renderScale : 1
+    const sw = Math.max(2, Math.round(w * scale))
+    const sh = Math.max(2, Math.round(h * scale))
+    this.ensureSlot(slot, sw, sh)
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo[slot])
-    gl.viewport(0, 0, w, h)
+    gl.viewport(0, 0, sw, sh)
     if (input.kind === 'shader') {
-      if (input.shader) this.drawIsf(input.shader, input.values, input.audio, input.time, w, h)
-      else this.drawBuiltin(input.params, input.audio, input.time, w, h)
+      if (input.shader) this.drawIsf(input.shader, input.values, input.audio, input.time, sw, sh)
+      else this.drawBuiltin(input.params, input.audio, input.time, sw, sh)
+    } else if (input.kind === 'generator') {
+      this.drawGenerator(input.generatorId ?? 'lines', input.genParams ?? { speed: 1, density: 1, hue: 0.5 }, input.audio, input.time, sw, sh)
     } else if (input.video) {
-      this.drawVideo(slot, input.video, w, h)
+      this.drawVideo(slot, input.video, sw, sh)
     } else {
       gl.clearColor(0, 0, 0, 1)
       gl.clear(gl.COLOR_BUFFER_BIT)
     }
-    this.runPost(slot, input.pedals, input.audio, input.time, w, h)
+    this.runPost(slot, input.pedals, input.audio, input.time, sw, sh)
   }
 
-  /** Run the mix pass into the given framebuffer (null = screen). */
+  /** v0.6 composite pass: 4 layers with blend modes, solo /
+   *  bypass and per-layer transitions, into the given framebuffer
+   *  (null = screen, but callers normally composite into the mix
+   *  texture and then presentFit / presentMapped). Crossfade is
+   *  folded into layer opacities here: A *= 1-xfade, B *= xfade. */
+  private runComposite(
+    fbo: WebGLFramebuffer | null,
+    xfade: number,
+    layers: LayerComposite[],
+  ) {
+    const gl = this.gl
+    const { w, h } = this.sizeCanvas()
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
+    gl.viewport(0, 0, w, h)
+    gl.useProgram(this.compProg)
+    if (!this.compU.u_tex) {
+      for (const name of ['u_tex', 'u_blend', 'u_op', 'u_transType', 'u_transProg', 'u_transP0', 'u_transP1', 'u_res']) {
+        const query = ['u_tex', 'u_blend', 'u_op', 'u_transType', 'u_transProg', 'u_transP0', 'u_transP1'].includes(name) ? `${name}[0]` : name
+        this.compU[name] = gl.getUniformLocation(this.compProg, query)
+      }
+    }
+    const anySolo = layers.some((l) => l.solo)
+    const op = new Float32Array(4)
+    const blend = new Int32Array(4)
+    const transType = new Int32Array(4)
+    const transProg = new Float32Array(4)
+    const transP0 = new Float32Array(4)
+    const transP1 = new Float32Array(4)
+    for (let i = 0; i < 4; i++) {
+      const l = layers[i] ?? defaultLayerComposite(0)
+      let o = l.opacity
+      if (i === 0) o *= 1 - xfade
+      if (i === 1) o *= xfade
+      if (l.bypassed) o = 0
+      if (anySolo && !l.solo) o = 0
+      op[i] = o
+      blend[i] = l.blend
+      transType[i] = l.transType
+      transProg[i] = l.transProgress
+      transP0[i] = l.transP0
+      transP1[i] = l.transP1
+      gl.activeTexture(gl.TEXTURE0 + i)
+      gl.bindTexture(gl.TEXTURE_2D, this.fbTex[i][this.freshIndex(i)])
+      gl.uniform1i(gl.getUniformLocation(this.compProg, `u_tex[${i}]`), i)
+    }
+    gl.uniform1iv(this.compU.u_blend, blend)
+    gl.uniform1fv(this.compU.u_op, op)
+    gl.uniform1iv(this.compU.u_transType, transType)
+    gl.uniform1fv(this.compU.u_transProg, transProg)
+    gl.uniform1fv(this.compU.u_transP0, transP0)
+    gl.uniform1fv(this.compU.u_transP1, transP1)
+    gl.uniform2f(this.compU.u_res, w, h)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    // The raw mix is the present source until the master chain
+    // runs (applyMasterPedals, same frame) and swaps it.
+    if (fbo === this.mixFbo) this.mixOutTex = this.mixTex
+  }
+
+  /** Legacy 2-deck mix wrapper (thumbnails / v0.2 callers). */
   private runMix(
     fbo: WebGLFramebuffer | null,
     xfade: number,
     opacityA: number,
     opacityB: number,
   ) {
-    const gl = this.gl
-    const { w, h } = this.sizeCanvas()
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
-    gl.viewport(0, 0, w, h)
-    gl.useProgram(this.mixProg)
-    if (!this.mixU.u_a) {
-      this.mixU.u_a = gl.getUniformLocation(this.mixProg, 'u_a')
-      this.mixU.u_b = gl.getUniformLocation(this.mixProg, 'u_b')
-      this.mixU.u_xfade = gl.getUniformLocation(this.mixProg, 'u_xfade')
-      this.mixU.u_opA = gl.getUniformLocation(this.mixProg, 'u_opA')
-      this.mixU.u_opB = gl.getUniformLocation(this.mixProg, 'u_opB')
-      this.mixU.u_res = gl.getUniformLocation(this.mixProg, 'u_res')
-    }
-    gl.activeTexture(gl.TEXTURE0)
-    gl.bindTexture(gl.TEXTURE_2D, this.fbTex[0][this.freshIndex(0)])
-    gl.uniform1i(this.mixU.u_a, 0)
-    gl.activeTexture(gl.TEXTURE1)
-    gl.bindTexture(gl.TEXTURE_2D, this.fbTex[1][this.freshIndex(1)])
-    gl.uniform1i(this.mixU.u_b, 1)
-    gl.uniform1f(this.mixU.u_xfade, xfade)
-    gl.uniform1f(this.mixU.u_opA, opacityA)
-    gl.uniform1f(this.mixU.u_opB, opacityB)
-    gl.uniform2f(this.mixU.u_res, w, h)
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    this.runComposite(fbo, xfade, [
+      defaultLayerComposite(opacityA),
+      defaultLayerComposite(opacityB),
+      defaultLayerComposite(0),
+      defaultLayerComposite(0),
+    ])
   }
 
   /**
-   * Mix the two rendered decks to the screen. xfade 0 = deck A only,
-   * 1 = deck B only. Deck opacities scale each side before the mix.
+   * v0.6 fit-mode present: draw the canvas-size mix texture to the
+   * screen buffer at the fit rect (letterbox / crop / stretch /
+   * 1:1 top-left). The screen is cleared black first, so 'fit'
+   * shows black bars, never a stretch.
+   */
+  presentFit(fitMode?: FitMode) {
+    const gl = this.gl
+    const mode = fitMode ?? this.fitMode
+    const { w: cw, h: ch } = this.sizeCanvas()
+    const { w: sw, h: sh } = this.screenSize()
+    const rect = fitRect(cw, ch, sw, sh, mode)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.viewport(0, 0, sw, sh)
+    gl.clearColor(0, 0, 0, 1)
+    gl.clear(gl.COLOR_BUFFER_BIT)
+    const mix = this.mixOutTex ?? this.mixTex
+    if (!mix) return
+    // Viewport = the fit rect (GL origin is bottom-left).
+    const vx = Math.round(rect.x)
+    const vy = Math.round(sh - (rect.y + rect.h))
+    const vw = Math.max(1, Math.round(rect.w))
+    const vh = Math.max(1, Math.round(rect.h))
+    gl.viewport(vx, vy, vw, vh)
+    gl.useProgram(this.blitProg)
+    if (!this.blitU.u_tex) {
+      this.blitU.u_tex = gl.getUniformLocation(this.blitProg, 'u_tex')
+      this.blitU.u_view = gl.getUniformLocation(this.blitProg, 'u_view')
+    }
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, mix)
+    gl.uniform1i(this.blitU.u_tex, 0)
+    gl.uniform4f(this.blitU.u_view, 0, 0, vw, vh)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    gl.viewport(0, 0, sw, sh)
+  }
+
+  /**
+   * Composite the rendered layers to the screen, with the fit mode.
+   * xfade 0 = layer A only, 1 = layer B only. Layer opacities scale
+   * each side before the mix. Full 4-layer form: presentComposite.
    */
   presentMix(xfade: number, opacityA: number, opacityB: number) {
-    this.runMix(null, xfade, opacityA, opacityB)
+    this.runComposite(this.mixFbo, xfade, [
+      defaultLayerComposite(opacityA),
+      defaultLayerComposite(opacityB),
+      defaultLayerComposite(0),
+      defaultLayerComposite(0),
+    ])
+    this.presentFit()
+  }
+
+  /** v0.6: composite 4 layers (blend / solo / bypass / transition)
+   *  to the screen, with the fit mode. */
+  presentComposite(xfade: number, layers: LayerComposite[]) {
+    this.runComposite(this.mixFbo, xfade, layers)
+    this.presentFit()
   }
 
   /** v0.5: mix the two decks into the mapping texture instead of
@@ -960,6 +1535,12 @@ export class VisualRenderer {
   renderMixToTexture(xfade: number, opacityA: number, opacityB: number) {
     if (!this.mixFbo) return
     this.runMix(this.mixFbo, xfade, opacityA, opacityB)
+  }
+
+  /** v0.6: composite all 4 layers into the mapping texture. */
+  renderCompositeToTexture(xfade: number, layers: LayerComposite[]) {
+    if (!this.mixFbo) return
+    this.runComposite(this.mixFbo, xfade, layers)
   }
 
   /**
@@ -975,7 +1556,7 @@ export class VisualRenderer {
     testPattern: TestPattern,
   ) {
     const gl = this.gl
-    const { w, h } = this.sizeCanvas()
+    const { w, h } = this.screenSize()
     gl.bindFramebuffer(gl.FRAMEBUFFER, null)
     gl.viewport(0, 0, w, h)
     gl.clearColor(0, 0, 0, 1)
@@ -991,13 +1572,18 @@ export class VisualRenderer {
     gl.uniform2f(u.u_res, w, h)
     gl.uniform1i(u.u_testPattern, TEST_PATTERN_ID[testPattern])
     for (const s of surfaces) {
-      // Source texture: the mix, or one deck's post-processed frame.
+      // Source texture: the mix (mastered, when a master chain is
+      // on), or one deck's post-processed frame.
       const srcTex =
         s.source === 'deckA'
           ? this.fbTex[0][this.freshIndex(0)]
           : s.source === 'deckB'
             ? this.fbTex[1][this.freshIndex(1)]
-            : this.mixTex
+            : s.source === 'deckC'
+              ? this.fbTex[2][this.freshIndex(2)]
+              : s.source === 'deckD'
+                ? this.fbTex[3][this.freshIndex(3)]
+                : (this.mixOutTex ?? this.mixTex)
       if (!srcTex) continue
       gl.activeTexture(gl.TEXTURE0)
       gl.bindTexture(gl.TEXTURE_2D, srcTex)
@@ -1046,6 +1632,22 @@ export class VisualRenderer {
         u.u_blend,
         s.blend.left, s.blend.right, s.blend.top, s.blend.bottom,
       )
+      gl.uniform4f(u.u_inputRect, s.inputRect.x, s.inputRect.y, s.inputRect.w, s.inputRect.h)
+      gl.uniform1i(u.u_rotation, s.rotation)
+      gl.uniform2f(u.u_canvasRes, this.targetW, this.targetH)
+      // v0.6 Phase 2 per-surface fit: quad aspect from the corner
+      // bbox in screen pixels; input aspect from the sampled rect
+      // in canvas pixels (rotation swaps the input's axes).
+      const xs = s.corners.map((c) => c.x)
+      const ys = s.corners.map((c) => c.y)
+      const quadW = Math.max(0.001, Math.max(...xs) - Math.min(...xs)) * w
+      const quadH = Math.max(0.001, Math.max(...ys) - Math.min(...ys)) * h
+      const inW = s.rotation === 0 ? s.inputRect.w : s.inputRect.h
+      const inH = s.rotation === 0 ? s.inputRect.h : s.inputRect.w
+      const inputAspect = Math.max(0.001, (inW * Math.max(1, this.targetW)) / Math.max(1, inH * Math.max(1, this.targetH)))
+      gl.uniform1i(u.u_fitMode, s.fit === 'fill' ? 1 : s.fit === 'fit' ? 2 : 0)
+      gl.uniform1f(u.u_quadAspect, quadW / quadH)
+      gl.uniform1f(u.u_inputAspect, inputAspect)
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
     }
   }
