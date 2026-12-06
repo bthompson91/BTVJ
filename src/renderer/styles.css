@@ -1,4 +1,4 @@
-/* BTVJ — skeuomorphic hardware theme (v0.6.1).
+/* BTVJ — skeuomorphic hardware theme (v0.7.0).
  *
  * Properly skeuomorphic, not flat retro: every control is a physical
  * object built from CSS gradients and shadows only (no images, no new
@@ -1457,3 +1457,9 @@ input[type='checkbox'] { accent-color: var(--amber); width: 18px; height: 18px; 
 @media (max-width: 900px) {
   .lab-view { display: flex; flex-direction: column; overflow: visible; }
 }
+
+/* v0.7 gamepad camera: per-layer patch rows wrap on narrow screens,
+ * and the pad list reads like the other status lines. */
+.gamepad-row { flex-wrap: wrap; }
+.gamepad-row label { width: auto; }
+.pad-list p { margin: 4px 0; }

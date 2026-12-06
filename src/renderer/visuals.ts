@@ -16,6 +16,7 @@ import {
 } from './isf'
 import { fitRect, type CanvasState, type FitMode } from './canvas'
 import { generatorMode, type GeneratorId, type GeneratorParams } from './generators'
+import { DEFAULT_CAMERA, isCameraIdentity, type CameraState } from './gamepad'
 
 
 // Raw WebGL2 fullscreen-quad GLSL visuals. No Three.js dependency.
@@ -317,6 +318,40 @@ void main() {
 }
 `
 
+
+// v0.7 FPS camera pass: the deck's scene texture, flown like a
+// camera — strafe pan (u_pan), dolly zoom (u_zoom), yaw rotation
+// (u_rot). Runs after the deck source is drawn and before the
+// pedal chain, so the pedals see the moved image, and it works
+// for every source kind (built-in / ISF / generator / clip /
+// camera) because it transforms the rendered texture, not the
+// shader. UVs are aspect-corrected so a pan feels the same in
+// both directions; samples outside the frame read black.
+const CAM_FRAG = `#version 300 es
+precision highp float;
+out vec4 outColor;
+uniform sampler2D u_scene;
+uniform vec2 u_res;
+uniform vec2 u_pan;
+uniform float u_zoom;
+uniform float u_rot;
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_res;
+  vec2 aspect = vec2(u_res.x / u_res.y, 1.0);
+  // Centre, aspect-correct, rotate (yaw), zoom (dolly), pan.
+  vec2 p = (uv - 0.5) * aspect;
+  float c = cos(u_rot);
+  float s = sin(u_rot);
+  p = mat2(c, -s, s, c) * p;
+  p = p / u_zoom + u_pan * aspect;
+  vec2 suv = p / aspect + 0.5;
+  if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
+    outColor = vec4(0.0, 0.0, 0.0, 1.0);
+  } else {
+    outColor = texture(u_scene, suv);
+  }
+}
+`
 
 // Generative sources (v0.6): one program, mode uniform. Sound-reactive
 // where sensible — bass pumps scale, beat flashes, treble shifts hue.
@@ -806,6 +841,9 @@ export type DeckRenderInput = {
   /** Live video element for clip/camera decks (null for shader decks). */
   video: HTMLVideoElement | null
   pedals: PedalInstance[]
+  /** v0.7 FPS camera for this deck. Identity (default) skips the
+   *  camera pass entirely. */
+  camera?: CameraState
 }
 
 type IsfProgram = {
@@ -868,6 +906,12 @@ export class VisualRenderer {
   private fbFbo: (WebGLFramebuffer | null)[][] = [[null, null], [null, null], [null, null], [null, null]]
   private fbWrite = [0, 0, 0, 0]
   private videoTex: (WebGLTexture | null)[] = [null, null, null, null]
+  /** v0.7 camera pass: one texture + FBO per slot, holding the
+   *  camera-flown scene before the pedal chain reads it. */
+  private camProg: WebGLProgram | null = null
+  private camU: Record<string, WebGLUniformLocation | null> = {}
+  private camTex: (WebGLTexture | null)[] = [null, null, null, null]
+  private camFbo: (WebGLFramebuffer | null)[] = [null, null, null, null]
 
   constructor(private canvas: HTMLCanvasElement) {
     const gl = canvas.getContext('webgl2', { antialias: false })
@@ -993,14 +1037,16 @@ export class VisualRenderer {
   private ensureSlot(slot: number, w: number, h: number) {
     if (w === this.slotW[slot] && h === this.slotH[slot] && this.sceneFbo[slot]) return
     const gl = this.gl
-    const texs = [this.sceneTex[slot], ...this.fbTex[slot]]
-    const fbos = [this.sceneFbo[slot], ...this.fbFbo[slot]]
+    const texs = [this.sceneTex[slot], this.camTex[slot], ...this.fbTex[slot]]
+    const fbos = [this.sceneFbo[slot], this.camFbo[slot], ...this.fbFbo[slot]]
     for (const tex of texs) if (tex) gl.deleteTexture(tex)
     for (const fbo of fbos) if (fbo) gl.deleteFramebuffer(fbo)
     this.slotW[slot] = w
     this.slotH[slot] = h
     this.sceneTex[slot] = this.makeTexture(w, h)
     this.sceneFbo[slot] = this.makeFbo(this.sceneTex[slot]!)
+    this.camTex[slot] = this.makeTexture(w, h)
+    this.camFbo[slot] = this.makeFbo(this.camTex[slot]!)
     this.fbTex[slot] = [this.makeTexture(w, h), this.makeTexture(w, h)]
     this.fbFbo[slot] = [this.makeFbo(this.fbTex[slot][0]!), this.makeFbo(this.fbTex[slot][1]!)]
     for (const fbo of this.fbFbo[slot]) {
@@ -1226,12 +1272,37 @@ export class VisualRenderer {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
   }
 
+  /** v0.7 camera pass: scene texture -> camera-flown texture.
+   *  Identity cameras never reach this (renderDeck skips the
+   *  pass), so a deck with no pad patched in costs nothing. */
+  private runCamera(slot: number, cam: CameraState, w: number, h: number) {
+    const gl = this.gl
+    if (!this.camProg) {
+      this.camProg = this.link(VERT, CAM_FRAG)
+      for (const name of ['u_scene', 'u_res', 'u_pan', 'u_zoom', 'u_rot']) {
+        this.camU[name] = gl.getUniformLocation(this.camProg, name)
+      }
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.camFbo[slot])
+    gl.viewport(0, 0, w, h)
+    gl.useProgram(this.camProg)
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, this.sceneTex[slot])
+    gl.uniform1i(this.camU.u_scene, 0)
+    gl.uniform2f(this.camU.u_res, w, h)
+    gl.uniform2f(this.camU.u_pan, cam.x, cam.y)
+    gl.uniform1f(this.camU.u_zoom, Math.max(0.05, cam.zoom))
+    gl.uniform1f(this.camU.u_rot, cam.rot)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+  }
+
   /** Pedalboard post pass for one deck: scene texture -> pedals ->
-   *  that deck's feedback texture. */
-  private runPost(slot: number, pedals: PedalInstance[], audio: AudioLevels, time: number, w: number, h: number) {
+   *  that deck's feedback texture. `source` overrides the scene
+   *  texture (the camera pass output) when given. */
+  private runPost(slot: number, pedals: PedalInstance[], audio: AudioLevels, time: number, w: number, h: number, source?: WebGLTexture | null) {
     const read = this.fbWrite[slot] === 0 ? 1 : 0
     this.runPostPass(
-      this.sceneTex[slot],
+      source ?? this.sceneTex[slot],
       this.fbTex[slot][read],
       this.fbFbo[slot][this.fbWrite[slot]],
       pedals, audio, time, w, h,
@@ -1395,7 +1466,15 @@ export class VisualRenderer {
       gl.clearColor(0, 0, 0, 1)
       gl.clear(gl.COLOR_BUFFER_BIT)
     }
-    this.runPost(slot, input.pedals, input.audio, input.time, sw, sh)
+    // v0.7 FPS camera: fly the just-drawn scene before the pedals
+    // see it. Identity camera = no pass, no cost.
+    const cam = input.camera ?? DEFAULT_CAMERA
+    if (isCameraIdentity(cam)) {
+      this.runPost(slot, input.pedals, input.audio, input.time, sw, sh)
+    } else {
+      this.runCamera(slot, cam, sw, sh)
+      this.runPost(slot, input.pedals, input.audio, input.time, sw, sh, this.camTex[slot])
+    }
   }
 
   /** v0.6 composite pass: 4 layers with blend modes, solo /

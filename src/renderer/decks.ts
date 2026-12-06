@@ -29,6 +29,11 @@ import {
   type TransitionId,
   type TransitionParams,
 } from './transitions'
+import {
+  DEFAULT_CAMERA,
+  validCamera,
+  type CameraState,
+} from './gamepad'
 
 export type DeckSourceKind = 'shader' | 'clip' | 'camera' | 'generator'
 
@@ -88,6 +93,11 @@ export type DeckConfig = {
   /** Transition fired when this layer's source changes / a scene fires. */
   transition: TransitionId
   transitionParams: TransitionParams
+  /** v0.7 — FPS camera for this layer's visual: strafe pan (x),
+   *  pitch pan (y), dolly zoom, yaw rotation. Applied in the deck
+   *  render pass, before the pedals, so the moved image is what
+   *  the pedals and the composite see. */
+  camera: CameraState
   /** v0.6 Phase 2 — clip transport. Cue points
    *  are named marks at a time in the clip; in/out trim the loop;
    *  playMode picks the loop behaviour; beatLoop re-loops a
@@ -159,6 +169,7 @@ export function defaultDeck(shaderId = 'builtin'): DeckConfig {
     pedals: [], opacity: 1, playing: true,
     blend: 'add', solo: false, bypassed: false, renderScale: 1,
     transition: 'fade', transitionParams: { ...DEFAULT_TRANSITION_PARAMS },
+    camera: { ...DEFAULT_CAMERA },
     cuePoints: [], inPoint: null, outPoint: null, playMode: 'loop', beatLoop: 0,
   }
 }
@@ -222,6 +233,7 @@ function validDeck(raw: unknown, fallbackShader = 'builtin'): DeckConfig {
     renderScale: d.renderScale === 0.5 || d.renderScale === 0.75 ? d.renderScale : 1,
     transition: validTransitionId(d.transition),
     transitionParams: validTransitionParams(d.transitionParams),
+    camera: validCamera(d.camera),
     cuePoints: validCuePoints(d.cuePoints),
     inPoint: typeof d.inPoint === 'number' && Number.isFinite(d.inPoint) && d.inPoint >= 0 ? d.inPoint : null,
     outPoint: typeof d.outPoint === 'number' && Number.isFinite(d.outPoint) && d.outPoint > 0 ? d.outPoint : null,

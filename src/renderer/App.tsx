@@ -138,6 +138,20 @@ import {
   type Params,
   type VisualState,
 } from './types'
+import {
+  DEFAULT_CAMERA,
+  FPS_KEY_CODES,
+  keysToInputWithYaw,
+  loadGamepadSettings,
+  pollGamepads,
+  readPadInput,
+  readPadLive,
+  saveGamepadSettings,
+  stepCamera,
+  type GamepadSettings,
+  type PadInfo,
+  type PadLive,
+} from './gamepad'
 import type { DisplayInfo, InstalledShaderMeta, OutputState } from '../preload/preload'
 
 const isOutput = window.location.hash === '#output'
@@ -328,6 +342,7 @@ function OutputView() {
             time,
             video: deck.kind === 'shader' || deck.kind === 'generator' ? null : video.getVideo(i),
             pedals: deck.pedals ?? [],
+            camera: deck.camera,
           }
         })
         for (let i = 0; i < 4; i++) {
@@ -584,6 +599,28 @@ function ControlView() {
   const [clipStatus, setClipStatus] = useState<Record<number, 'ok' | 'missing' | 'unknown'>>({})
   const [convertState, setConvertState] = useState<{ layer: number; progress: number; status: string } | null>(null)
   const convertAbortRef = useRef<AbortController | null>(null)
+  // --- v0.7: gamepad FPS camera (gamepad.ts) ---
+  const [gamepadSettings, setGamepadSettingsState] = useState<GamepadSettings>(loadGamepadSettings)
+  const gamepadSettingsRef = useRef(gamepadSettings)
+  gamepadSettingsRef.current = gamepadSettings
+  const setGamepadSettings = useCallback((next: GamepadSettings) => {
+    setGamepadSettingsState(next)
+    saveGamepadSettings(next)
+  }, [])
+  /** Connected pads, refreshed ~4 Hz for the Settings panel. */
+  const [pads, setPads] = useState<PadInfo[]>([])
+  /** Live stick readout for the pad under test (Settings). */
+  const [padLive, setPadLive] = useState<PadLive | null>(null)
+  /** Bumps the Settings camera readouts (they read decksRef). */
+  const [padUiTick, setPadUiTick] = useState(0)
+  /** FPS keys held down (keyboard camera path). */
+  const fpsKeysRef = useRef<Set<string>>(new Set())
+  /** Mouse-look drag on the preview (yaw/pitch for the focus deck). */
+  const mouseLookRef = useRef<{ x: number; y: number } | null>(null)
+  /** Throttled camera persist (cameras move every frame; the save
+   *  only needs to land about once a second, plus on reset). */
+  const camDirtyRef = useRef(false)
+  const lastCamSaveRef = useRef(0)
   // --- v0.6 Phase 2: second output display picker ---
   const [output2DisplayId, setOutput2DisplayId] = useState<number | ''>('')
   // --- v0.6 Phase 2: library browser preview (render on selection) ---
@@ -1234,6 +1271,55 @@ function ControlView() {
         const done = video.tickTransport(i, deck, secondsPerBeat, dt)
         if (done === 'once-done') updateDeckRef.current(i, { playing: false })
       })
+      // v0.7 — gamepad FPS camera: poll each patched pad every
+      // frame and fly that deck's camera. Cameras live on the
+      // decks (decksRef), so the preview, thumbnails, cue monitor
+      // and the output window all see the same flown visual —
+      // the camera state is relayed in VisualState with the deck.
+      // The save is throttled (~1 Hz) because cameras move
+      // every frame; a reset saves immediately.
+      {
+        const gs = gamepadSettingsRef.current
+        let hueDelta = 0
+        let hueChanged = false
+        gs.decks.forEach((dg, i) => {
+          if (dg.padIndex === null) return
+          const input = readPadInput(dg.padIndex, dg)
+          if (input.resetPressed) {
+            decksRef.current[i] = { ...decksRef.current[i], camera: { ...DEFAULT_CAMERA } }
+            camDirtyRef.current = true
+          } else {
+            const cur = decksRef.current[i].camera
+            const next = stepCamera(cur, input, dt, dg.sensitivity)
+            if (next.x !== cur.x || next.y !== cur.y || next.zoom !== cur.zoom || next.rot !== cur.rot) {
+              decksRef.current[i] = { ...decksRef.current[i], camera: next }
+              camDirtyRef.current = true
+            }
+          }
+          if (input.hueDownPressed) { hueDelta -= 0.05; hueChanged = true }
+          if (input.hueUpPressed) { hueDelta += 0.05; hueChanged = true }
+        })
+        if (hueChanged) {
+          setParams((prev) => ({ ...prev, hue: (((prev.hue + hueDelta) % 1) + 1) % 1 }))
+        }
+        // Keyboard + mouse-look drive the focus deck (WASD move,
+        // Q/E + arrows look, Shift = precision, R resets).
+        if (fpsKeysRef.current.size > 0) {
+          const fi = gs.focusDeck
+          const input = keysToInputWithYaw(fpsKeysRef.current)
+          const cur = decksRef.current[fi].camera
+          const next = stepCamera(cur, input, dt, 1)
+          if (next.x !== cur.x || next.y !== cur.y || next.zoom !== cur.zoom || next.rot !== cur.rot) {
+            decksRef.current[fi] = { ...decksRef.current[fi], camera: next }
+            camDirtyRef.current = true
+          }
+        }
+        if (camDirtyRef.current && now - lastCamSaveRef.current > 1000) {
+          lastCamSaveRef.current = now
+          camDirtyRef.current = false
+          saveDecks(decksRef.current)
+        }
+      }
       // v0.6 Phase 2 — palette cycles on the beat (rising edge).
       const pal = paletteRef.current
       if (pal.cycleOnBeat && pal.colours.length > 1) {
@@ -1340,6 +1426,7 @@ function ControlView() {
           time,
           video: deck.kind === 'shader' || deck.kind === 'generator' ? null : video.getVideo(slot),
           pedals: effPedals,
+          camera: deck.camera,
         }
       })
       // Deck thumbnails (small canvases) + the mix preview.
@@ -1673,6 +1760,56 @@ function ControlView() {
     return () => window.removeEventListener('keydown', onKey)
   }, [doUndo])
 
+  // v0.7: poll connected gamepads ~4 Hz for the Settings panel
+  // (the per-frame camera poll lives in the preview tick).
+  // Also refreshes the camera readouts, which read decksRef.
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const found = pollGamepads()
+      setPads(found)
+      const focusPad = gamepadSettingsRef.current.decks[gamepadSettingsRef.current.focusDeck]?.padIndex
+      const testPad = focusPad ?? found[0]?.index ?? null
+      setPadLive(testPad === null ? null : readPadLive(testPad))
+      setPadUiTick((t) => t + 1)
+    }, 250)
+    return () => window.clearInterval(id)
+  }, [])
+
+  // v0.7: FPS keyboard camera (WASD move, Q/E yaw, arrows look,
+  // Shift precision, R reset). Ignored while typing in a field,
+  // and the arrows stay with the mapping nudge while Map mode is
+  // on — the map handler owns them then.
+  useEffect(() => {
+    const isTyping = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      return !!target && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA')
+    }
+    const onDown = (e: KeyboardEvent) => {
+      if (isTyping(e)) return
+      if ((FPS_KEY_CODES as readonly string[]).includes(e.key) || (FPS_KEY_CODES as readonly string[]).includes(e.code)) {
+        if (e.code.startsWith('Arrow') && mapMode) return
+        if (e.code.startsWith('Arrow')) e.preventDefault()
+        fpsKeysRef.current.add(e.code)
+        return
+      }
+      if (e.code === 'KeyR' && !e.ctrlKey && !e.metaKey) {
+        const fi = gamepadSettingsRef.current.focusDeck
+        decksRef.current[fi] = { ...decksRef.current[fi], camera: { ...DEFAULT_CAMERA } }
+        saveDecks(decksRef.current)
+        setPadUiTick((t) => t + 1)
+      }
+    }
+    const onUp = (e: KeyboardEvent) => {
+      fpsKeysRef.current.delete(e.code)
+    }
+    window.addEventListener('keydown', onDown)
+    window.addEventListener('keyup', onUp)
+    return () => {
+      window.removeEventListener('keydown', onDown)
+      window.removeEventListener('keyup', onUp)
+    }
+  }, [mapMode])
+
   // v0.6 Phase 2: lyrics auto-advance (one line per N seconds).
   useEffect(() => {
     if (!lyrics.enabled || lyrics.autoAdvanceSec <= 0 || lyrics.lines.length === 0) return
@@ -1969,7 +2106,7 @@ function ControlView() {
     <div className="app">
       <header className="deck-header">
         <div className="tape-slot" aria-hidden><span className="tape-label">BTVJ • VHS</span></div>
-        <h1>BTVJ <span className="version">v0.6.1</span></h1>
+        <h1>BTVJ <span className="version">v0.7.0</span></h1>
         <span className="hint">
           {hasBridge ? 'Electron' : 'Browser preview — output window, MIDI + mic still work, NDI needs the app'}
         </span>
@@ -2032,6 +2169,40 @@ function ControlView() {
           <div
             className="preview-deck"
             style={{ aspectRatio: `${canvasState.width} / ${canvasState.height}` }}
+            onPointerDown={(e) => {
+              // v0.7 mouse-look: drag the preview to look around
+              // with the focus deck's camera (yaw + pitch). Map
+              // mode and the eyedropper keep their own gestures.
+              if (mapMode || eyedropArmed || e.button !== 0) return
+              mouseLookRef.current = { x: e.clientX, y: e.clientY }
+              ;(e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId)
+            }}
+            onPointerMove={(e) => {
+              const last = mouseLookRef.current
+              if (!last) return
+              const dx = e.clientX - last.x
+              const dy = e.clientY - last.y
+              mouseLookRef.current = { x: e.clientX, y: e.clientY }
+              const fi = gamepadSettingsRef.current.focusDeck
+              const cur = decksRef.current[fi].camera
+              const rot = cur.rot + dx * 0.005
+              decksRef.current[fi] = {
+                ...decksRef.current[fi],
+                camera: {
+                  x: cur.x,
+                  y: Math.min(1, Math.max(-1, cur.y - dy * 0.002)),
+                  zoom: cur.zoom,
+                  rot: ((rot + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI,
+                },
+              }
+              camDirtyRef.current = true
+            }}
+            onPointerUp={() => {
+              mouseLookRef.current = null
+            }}
+            onPointerCancel={() => {
+              mouseLookRef.current = null
+            }}
             onClick={(e) => {
               // v0.6 Phase 2 eyedropper: click the preview (while the
               // dropper is armed) to pick a colour off the picture.
@@ -2330,6 +2501,17 @@ function ControlView() {
                 onSolo={(solo) => updateDeck(i, { solo })}
                 onBypass={(bypassed) => updateDeck(i, { bypassed })}
                 onRenderScale={(rs) => updateDeck(i, { renderScale: rs })}
+                gamepadLabel={
+                  gamepadSettings.decks[i]?.padIndex === null || gamepadSettings.decks[i]?.padIndex === undefined
+                    ? null
+                    : (pads.find((p) => p.index === gamepadSettings.decks[i].padIndex)?.label ?? `Pad ${(gamepadSettings.decks[i].padIndex ?? 0) + 1}`)
+                }
+                onResetCamera={() => {
+                  const next = [...decksRef.current] as [DeckConfig, DeckConfig, DeckConfig, DeckConfig]
+                  next[i] = { ...next[i], camera: { ...DEFAULT_CAMERA } }
+                  persistDecks(next)
+                }}
+                onFocusCamera={() => setGamepadSettings({ ...gamepadSettings, focusDeck: i as 0 | 1 | 2 | 3 })}
                 onTransition={(t) => updateDeck(i, { transition: t })}
                 onTransitionParam={(key, v) => updateDeck(i, { transitionParams: { ...decks[i].transitionParams, [key]: v } })}
                 onFireTransition={() => triggerTransition(i)}
@@ -2800,6 +2982,136 @@ function ControlView() {
               {displays.map((d) => ` ${d.label} ${d.bounds.width}×${d.bounds.height}`).join('')}
             </span>
           </div>
+        </section>
+
+        <section className="panel gamepad-panel">
+          <h2>Gamepad — fly the visual like a camera</h2>
+          <p className="note">
+            Patch a connected controller into a layer and fly its visual
+            with proper FPS sticks. Left stick moves (X = strafe, Y =
+            forward/back — dolly in/out), right stick looks (X = yaw,
+            Y = pitch). LT = precision (slow), RT = sprint (fast), A =
+            reset the camera, LB/RB = hue down/up. The camera moves the
+            picture before the pedals, so it works on shaders, generators,
+            clips and live camera alike, in the preview and on output.
+          </p>
+          {pads.length === 0 ? (
+            <p className="status">
+              <span className="led" /> No game controller connected — plug
+              one in (USB or Bluetooth) and press any button so the
+              browser sees it. The camera still works from the keyboard
+              below.
+            </p>
+          ) : (
+            <div className="pad-list">
+              {pads.map((pad) => (
+                <p className="status" key={pad.index}>
+                  <span className="led led-green" /> Pad {pad.index + 1}: {pad.label}
+                </p>
+              ))}
+            </div>
+          )}
+          <div className="param-row">
+            <label>Keyboard / mouse-look drives</label>
+            <select
+              value={gamepadSettings.focusDeck}
+              onChange={(e) => setGamepadSettings({ ...gamepadSettings, focusDeck: Number(e.target.value) as 0 | 1 | 2 | 3 })}
+              aria-label="Focus layer for keyboard and mouse-look"
+            >
+              {([0, 1, 2, 3] as const).map((i) => (
+                <option key={i} value={i}>Layer {LAYER_LABELS[i]}</option>
+              ))}
+            </select>
+            <span className="status">
+              WASD = move, Q/E = yaw, arrows = look, Shift = precision, R = reset.
+              Drag the preview to look around. Arrow keys stay with the
+              mapping nudge while Map mode is on.
+            </span>
+          </div>
+          {([0, 1, 2, 3] as const).map((i) => {
+            const dg = gamepadSettings.decks[i]
+            const cam = decks[i]?.camera ?? { ...DEFAULT_CAMERA }
+            const patchedTwice = dg.padIndex !== null &&
+              gamepadSettings.decks.some((other, j) => j !== i && other.padIndex === dg.padIndex)
+            return (
+              <div className="param-row gamepad-row" key={i}>
+                <label>Layer {LAYER_LABELS[i]} pad</label>
+                <select
+                  value={dg.padIndex === null ? '' : String(dg.padIndex)}
+                  onChange={(e) => {
+                    const next = { ...gamepadSettings, decks: [...gamepadSettings.decks] as GamepadSettings['decks'] }
+                    next.decks[i] = { ...dg, padIndex: e.target.value === '' ? null : Number(e.target.value) }
+                    setGamepadSettings(next)
+                  }}
+                  aria-label={`Gamepad for layer ${LAYER_LABELS[i]}`}
+                >
+                  <option value="">None</option>
+                  {pads.map((pad) => (
+                    <option key={pad.index} value={pad.index}>
+                      Pad {pad.index + 1} — {pad.label}
+                    </option>
+                  ))}
+                </select>
+                <label>
+                  Deadzone{' '}
+                  <input
+                    type="range" min={0} max={0.5} step={0.01} value={dg.deadzone}
+                    onChange={(e) => {
+                      const next = { ...gamepadSettings, decks: [...gamepadSettings.decks] as GamepadSettings['decks'] }
+                      next.decks[i] = { ...dg, deadzone: Number(e.target.value) }
+                      setGamepadSettings(next)
+                    }}
+                    aria-label={`Deadzone for layer ${LAYER_LABELS[i]}`}
+                  />
+                  {' '}{dg.deadzone.toFixed(2)}
+                </label>
+                <label>
+                  Sensitivity{' '}
+                  <input
+                    type="range" min={0.25} max={3} step={0.05} value={dg.sensitivity}
+                    onChange={(e) => {
+                      const next = { ...gamepadSettings, decks: [...gamepadSettings.decks] as GamepadSettings['decks'] }
+                      next.decks[i] = { ...dg, sensitivity: Number(e.target.value) }
+                      setGamepadSettings(next)
+                    }}
+                    aria-label={`Sensitivity for layer ${LAYER_LABELS[i]}`}
+                  />
+                  {' '}{dg.sensitivity.toFixed(2)}×
+                </label>
+                <span className="status" key={padUiTick}>
+                  cam x {cam.x.toFixed(2)} · y {cam.y.toFixed(2)} · zoom {cam.zoom.toFixed(2)}× · yaw {(cam.rot * 180 / Math.PI).toFixed(0)}°
+                </span>
+                <button
+                  onClick={() => {
+                    const next = [...decksRef.current] as [DeckConfig, DeckConfig, DeckConfig, DeckConfig]
+                    next[i] = { ...next[i], camera: { ...DEFAULT_CAMERA } }
+                    persistDecks(next)
+                  }}
+                >
+                  Reset camera
+                </button>
+                {patchedTwice && (
+                  <span className="error">⚠ This pad is also patched into another layer — both layers will fly together.</span>
+                )}
+              </div>
+            )
+          })}
+          {padLive && (
+            <p className="status">
+              Live test — Pad {padLive.index + 1}: sticks [
+              {padLive.axes.slice(0, 4).map((a) => a.toFixed(2)).join(', ')}]
+              {' · '}LT {padLive.buttons[6]?.value.toFixed(2) ?? '0.00'}
+              {' · '}RT {padLive.buttons[7]?.value.toFixed(2) ?? '0.00'}
+              {' · '}A {padLive.buttons[0]?.pressed ? 'pressed' : '—'}
+              {' · '}LB/RB {padLive.buttons[4]?.pressed ? 'LB' : ''}{padLive.buttons[5]?.pressed ? 'RB' : ''}
+            </p>
+          )}
+          <p className="note">
+            One pad per layer is the default — pick the same pad on two
+            layers only on purpose (both layers fly together, and the
+            panel warns you). Camera position is saved with the layer,
+            so a look comes back with the show.
+          </p>
         </section>
 
         <section className="panel library-panel">
@@ -4923,6 +5235,9 @@ function DeckCard({
   onSolo,
   onBypass,
   onRenderScale,
+  gamepadLabel,
+  onResetCamera,
+  onFocusCamera,
   onTransition,
   onTransitionParam,
   onFireTransition,
@@ -4969,6 +5284,10 @@ function DeckCard({
   onSolo: (solo: boolean) => void
   onBypass: (bypassed: boolean) => void
   onRenderScale: (rs: 0.5 | 0.75 | 1) => void
+  /** v0.7: patched pad label for this layer (null = none). */
+  gamepadLabel: string | null
+  onResetCamera: () => void
+  onFocusCamera: () => void
   onTransition: (t: import('./transitions').TransitionId) => void
   onTransitionParam: (key: 'p0' | 'p1' | 'p2' | 'duration', v: number) => void
   onFireTransition: () => void
@@ -5235,6 +5554,25 @@ function DeckCard({
           </p>
         </div>
       )}
+
+      <h4>Layer — camera (gamepad)</h4>
+      <div className="row">
+        <span className="status">
+          {gamepadLabel ? (
+            <>🎮 {gamepadLabel}</>
+          ) : (
+            <>🎮 No pad — patch one in Settings → Gamepad</>
+          )}
+          {' · '}cam x {deck.camera.x.toFixed(2)} · y {deck.camera.y.toFixed(2)}
+          {' · '}zoom {deck.camera.zoom.toFixed(2)}× · yaw {(deck.camera.rot * 180 / Math.PI).toFixed(0)}°
+        </span>
+        <button onClick={onResetCamera} title="Reset this layer's camera to centre / zoom 1.0">
+          Reset camera
+        </button>
+        <button onClick={onFocusCamera} title="Drive this layer with the keyboard and mouse-look">
+          ⌨ Focus
+        </button>
+      </div>
 
       <h4>Layer — blend &amp; transition</h4>
       <div className="row">

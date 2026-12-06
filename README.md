@@ -645,6 +645,51 @@ Chromatic Aberration (was purple) is now cyan, Hue/Saturation
 Scanlines (near-black green) are shade-distinct from the vivid
 Overdrive green and are unchanged.
 
+## v0.7 — gamepad FPS camera
+
+Patch a connected game controller into a layer and fly its visual
+like a first-person camera (`src/renderer/gamepad.ts`, assignment
+in `btvj.gamepad`, camera saved on the layer in `btvj.decks`).
+Works in the preview and on output, per layer, so A and B can be
+flown independently. The camera is a UV transform applied to the
+deck's rendered picture before the pedal chain — it works on
+shaders, generators, clips and live camera alike, and the existing
+speed/hue/scale knobs keep working alongside it.
+
+| Control | Does |
+| --- | --- |
+| Left stick X | Strafe left/right (pan sideways) |
+| Left stick Y | Forward/back — dolly in/out (zoom) |
+| Right stick X | Look left/right — yaw (rotate the view) |
+| Right stick Y | Look up/down — pitch (tilt the view) |
+| LT (hold) | Precision — moves at ¼ speed |
+| RT (hold) | Sprint — moves at 2.5× speed |
+| A / Cross | Reset the camera (centre, zoom 1.0) |
+| LB / RB | Nudge the global hue down / up |
+
+The visual is a flat plane, so pitch has no horizon to tilt
+against — it moves the view vertically, which reads as looking
+up/down. Triggers are speed modifiers, not zoom: forward on the
+left stick already dollies in. Deadzone (default 0.15) and
+sensitivity (default 1×) are per layer. One pad per layer is the
+default; patching the same pad into two layers flies both together
+(the panel warns you). If no pad is connected the Settings panel
+says so plainly.
+
+Keyboard + mouse fallback (drives the focus layer, picked in
+Settings → Gamepad or with the ⌨ Focus button on a layer card):
+WASD = move (W/S dolly, A/D strafe), Q/E = yaw, arrow keys =
+look, Shift = precision, R = reset. Drag the preview to look
+around (yaw + pitch). Arrow keys stay with the mapping nudge
+while Map mode is on. Mouse-look and arrows do nothing while
+you're typing in a field.
+
+Limits: no real gamepad has been tested yet (sandbox has none) —
+the stick/deadzone/speed math is unit-checked in Node, and the
+Gamepad API polling code runs clean with no pad connected. The
+camera pass is skipped entirely when a layer's camera is at
+identity, so unpatched layers cost nothing.
+
 ## v0.6.1 — trademark cleanup
 
 Naming-only release: borrowed feature names renamed to generic
