@@ -12,6 +12,11 @@ export type AudioLevels = {
 
 export type VisualState = {
   params: Params
+  /** v0.8.1 — raw Mixer knob values (before the audio-reactive
+   *  `eff` scaling). The output window's master-controls pass
+   *  uses these; `params` above is the audio-reactive set the
+   *  kaleidoscope's scale still reads. */
+  masterParams?: Params
   audio: AudioLevels
   time: number // seconds, monotonic
   /** 'builtin' or an installed shader's file-stem id. */

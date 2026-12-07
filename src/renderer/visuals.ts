@@ -136,37 +136,45 @@ float hash21(vec2 p) {
 
 vec4 applyPedal(int type, vec4 col, vec2 uv, float p0, float p1, float p2, float p3) {
   if (type == 1) {
-    // distortion: tanh soft-clip, tone blends toward luminance
+    // distortion: tanh soft-clip, tone blends toward luminance,
+    // level = output gain (p2). Knobs: drive / tone / level.
     vec3 d = tanh(col.rgb * p0);
     d = d / max(tanh(p0), 0.001);
     float l = dot(d, LUM);
-    return vec4(mix(vec3(l), d, p1), col.a);
+    return vec4(mix(vec3(l), d, p1) * p2, col.a);
   }
   if (type == 2) {
-    // overdrive: gentler clip, keeps some of the original
+    // overdrive: gentler clip, keeps some of the original.
+    // Tone blends the clipped signal toward luminance, level is
+    // output gain. Knobs: drive / tone / level.
     vec3 d = tanh(col.rgb * p0 * 0.6);
-    return vec4(mix(col.rgb, d, 0.85), col.a);
+    float l = dot(d, LUM);
+    vec3 t = mix(vec3(l), d, p1) * p2;
+    return vec4(mix(col.rgb, t, 0.85), col.a);
   }
   if (type == 3) {
-    // bitcrusher: quantised UV (sample-rate hold) + quantised colour
+    // bitcrusher: quantised UV (sample-rate hold) + quantised colour.
+    // Knobs: bits / hold / level.
     vec2 uvq = floor(uv * p1) / p1;
     vec4 c = texture(u_scene, uvq);
     float levels = pow(2.0, p0);
-    c.rgb = floor(c.rgb * levels) / levels;
+    c.rgb = floor(c.rgb * levels) / levels * p2;
     return c;
   }
   if (type == 4) {
-    // delay: feedback trails from the previous post-processed frame
+    // delay: feedback trails from the previous post-processed frame.
+    // Knobs: feedback / time / level (echo level).
     vec2 uv2 = uv + vec2(sin(u_time * 2.0 + p1 * 6.2831) * 0.01 * p1, 0.0);
     vec4 echo = texture(u_feedback, uv2);
-    return mix(col, echo, p0 * 0.85);
+    return mix(col, echo, p0 * 0.85 * p2);
   }
   if (type == 5) {
-    // chorus: two detuned copies, LFO-modulated offsets
+    // chorus: two detuned copies, LFO-modulated offsets.
+    // Knobs: rate / depth / mix (mix 2/3 reproduces the old fixed blend).
     float o = p1 * 0.02 * sin(u_time * p0 * 6.2831);
     vec4 a = texture(u_scene, uv + vec2(o, 0.0));
     vec4 b = texture(u_scene, uv - vec2(o * 0.7, 0.0));
-    return (a + b + col) / 3.0;
+    return mix(col, (a + b) * 0.5, p2);
   }
   if (type == 6) {
     // flanger: very short modulated delay + feedback
@@ -204,40 +212,59 @@ vec4 applyPedal(int type, vec4 col, vec2 uv, float p0, float p1, float p2, float
     return c;
   }
   if (type == 10) {
-    // chromatic aberration: red/blue pulled apart horizontally
-    float r = texture(u_scene, uv + vec2(p0, 0.0)).r;
-    float b = texture(u_scene, uv - vec2(p0, 0.0)).b;
-    return vec4(r, col.g, b, col.a);
+    // chromatic aberration: red/blue pulled apart horizontally.
+    // Knobs: amount / edge (shift grows toward the edges when 1,
+    // uniform when 0) / green (green-channel shift).
+    float edge = mix(1.0, distance(uv, vec2(0.5)) * 2.0, p1);
+    float r = texture(u_scene, uv + vec2(p0 * edge, 0.0)).r;
+    float g = texture(u_scene, uv + vec2(p2 * edge, 0.0)).g;
+    float b = texture(u_scene, uv - vec2(p0 * edge, 0.0)).b;
+    return vec4(r, g, b, col.a);
   }
   if (type == 11) {
-    // blur: 9-tap box blur, p0 = radius in pixels
+    // blur: 9-tap box blur. Knobs: amount (radius) / bright
+    // (post gain) / soft (blend toward a 3x-wider halo tap).
     vec2 step = vec2(p0) / u_res;
     vec3 acc = vec3(0.0);
+    vec3 wide = vec3(0.0);
     for (int x = -1; x <= 1; x++) {
       for (int y = -1; y <= 1; y++) {
-        acc += texture(u_scene, uv + vec2(float(x), float(y)) * step).rgb;
+        vec2 o = vec2(float(x), float(y));
+        acc += texture(u_scene, uv + o * step).rgb;
+        wide += texture(u_scene, uv + o * step * 3.0).rgb;
       }
     }
-    return vec4(acc / 9.0, col.a);
+    return vec4(mix(acc / 9.0, wide / 9.0, p2) * p1, col.a);
   }
   if (type == 12) {
-    // pixelate: quantise UV into blocks (colour untouched)
-    vec2 grid = vec2(p0, p0 * u_res.y / u_res.x);
-    vec2 uvq = (floor(uv * grid) + 0.5) / grid;
+    // pixelate: quantise UV into blocks (colour untouched).
+    // Knobs: block size / aspect (block height ratio) / offset
+    // (grid phase, in fractions of a block).
+    vec2 grid = vec2(p0, p0 * u_res.y / u_res.x / p1);
+    vec2 uvq = (floor(uv * grid + vec2(p2)) + 0.5) / grid;
     return texture(u_scene, uvq);
   }
   if (type == 13) {
-    // posterize: quantise colour levels
-    return vec4(floor(col.rgb * p0) / p0, col.a);
+    // posterize: quantise colour levels.
+    // Knobs: levels / dither (hash noise before quantising) / gamma.
+    vec3 c = pow(max(col.rgb, vec3(0.0)), vec3(p2));
+    c += (hash21(uv * u_res + fract(u_time)) - 0.5) * p1 / max(p0, 1.0);
+    return vec4(floor(clamp(c, 0.0, 1.0) * p0) / p0, col.a);
   }
   if (type == 14) {
-    // invert: p0 = amount (wet/dry gives partial invert too)
-    return vec4(mix(col.rgb, vec3(1.0) - col.rgb, p0), col.a);
+    // invert. Knobs: amount / solarize (only pixels brighter
+    // than this invert — 0 = everything, like before) / saturation.
+    float l = dot(col.rgb, LUM);
+    vec3 inv = mix(col.rgb, vec3(1.0) - col.rgb, step(p1, l));
+    vec3 c = mix(col.rgb, inv, p0);
+    float ll = dot(c, LUM);
+    return vec4(mix(vec3(ll), c, p2), col.a);
   }
   if (type == 15) {
-    // vignette: darkened corners
+    // vignette: darkened corners.
+    // Knobs: amount / size (where the falloff starts) / feather.
     float d = distance(uv, vec2(0.5));
-    return vec4(col.rgb * (1.0 - p0 * smoothstep(0.35, 0.85, d)), col.a);
+    return vec4(col.rgb * (1.0 - p0 * smoothstep(p1, p1 + p2, d)), col.a);
   }
   if (type == 16) {
     // scanlines / CRT: barrel curve + scanlines + flicker
@@ -251,7 +278,8 @@ vec4 applyPedal(int type, vec4 col, vec2 uv, float p0, float p1, float p2, float
     return c;
   }
   if (type == 17) {
-    // hue / saturation: YIQ hue rotation, then saturation
+    // hue / saturation: YIQ hue rotation, then saturation.
+    // Knobs: hue / saturation / bright.
     vec3 yiq = mat3(0.299, 0.587, 0.114,
                     0.596, -0.274, -0.322,
                     0.211, -0.523, 0.312) * col.rgb;
@@ -263,12 +291,13 @@ vec4 applyPedal(int type, vec4 col, vec2 uv, float p0, float p1, float p2, float
                   1.0, -0.272, -0.647,
                   1.0, -1.106, 1.703) * rot;
     float l = dot(c, LUM);
-    return vec4(mix(vec3(l), c, p1), col.a);
+    return vec4(mix(vec3(l), c, p1) * p2, col.a);
   }
   if (type == 18) {
     // mask pedal (v0.5): rect / ellipse cut-out of the picture.
-    // p0 = shape (0 rect, 1 ellipse), p1 = feather, p2 = size,
-    // p3 = invert (0/1). Outside the mask goes to black.
+    // Knobs: shape (0 rect, 1 ellipse) / feather / size.
+    // (Invert was dropped in v0.8.1 — it lives on mapping surfaces.)
+    // Outside the mask goes to black.
     float m;
     if (p0 < 0.5) {
       vec2 d = abs(uv - 0.5) - vec2(p2 * 0.5, p2 * 0.5 * u_res.y / u_res.x);
@@ -279,7 +308,6 @@ vec4 applyPedal(int type, vec4 col, vec2 uv, float p0, float p1, float p2, float
       float dist = length(d) - 1.0;
       m = 1.0 - smoothstep(-p1 * 2.0, 0.0, dist);
     }
-    if (p3 > 0.5) m = 1.0 - m;
     return vec4(col.rgb * m, col.a);
   }
   return col;
@@ -454,12 +482,86 @@ void main() {
     }
     col = hsv2rgb(vec3(fract(hue + uv.x * 0.2), 0.8, clamp(v, 0.0, 1.0)));
   } else if (u_mode == 9) {
-    // Static: TV noise.
+    // Static: TV noise (flat per-frame hash — the light version;
+    // TV Snow below is the heavy authentic one).
     float n = hash21(uv * u_res + fract(t * 60.0));
     col = vec3(n);
-  } else {
+  } else if (u_mode == 10) {
     // Solid Colour.
     col = hsv2rgb(vec3(u_hue, 0.85, 0.9));
+  } else if (u_mode == 11) {
+    // TV Snow: the untuned-TV look — coarse grain + fine grain,
+    // slow vertical roll, occasional horizontal tear band. Bass
+    // pumps the brightness; density sets the grain size.
+    float roll = fract(t * 0.045);
+    float ry = fract(uv.y + roll * 0.12);
+    float tearY = fract(t * 0.13 + 0.37);
+    float tearAmp = hash21(vec2(floor(t * 6.0), 7.0)) - 0.5;
+    float tearBand = smoothstep(0.03, 0.0, abs(ry - tearY));
+    float tear = tearBand * tearAmp * 0.25;
+    vec2 suv = vec2(fract(uv.x + tear), ry);
+    float cell = 0.28 / max(u_density, 0.25);
+    float coarse = hash21(floor(suv * u_res * cell) + fract(t * 24.0));
+    float fine = hash21(suv * u_res + fract(t * 60.0));
+    float n = clamp(coarse * 0.65 + fine * 0.55, 0.0, 1.0);
+    n *= 0.72 + u_bass * 0.45;
+    col = vec3(n);
+  } else if (u_mode == 12) {
+    // Colour Bars: the 7-bar broadcast test pattern — white,
+    // yellow, cyan, green, magenta, red, blue, in that order —
+    // with a pluge strip along the bottom (density sets the
+    // strip height). Hue rotates the bars; the beat breathes
+    // the brightness a touch. Static by design: it is a test card.
+    vec3 bars[7];
+    bars[0] = vec3(1.0, 1.0, 1.0);
+    bars[1] = vec3(1.0, 1.0, 0.0);
+    bars[2] = vec3(0.0, 1.0, 1.0);
+    bars[3] = vec3(0.0, 1.0, 0.0);
+    bars[4] = vec3(1.0, 0.0, 1.0);
+    bars[5] = vec3(1.0, 0.0, 0.0);
+    bars[6] = vec3(0.0, 0.0, 1.0);
+    float stripH = clamp(0.14 * u_density, 0.0, 0.3);
+    vec3 bar = bars[clamp(int(floor(uv.x * 7.0)), 0, 6)];
+    if (uv.y > 1.0 - stripH) {
+      // Pluge strip: black, dark grey, white, black quarters.
+      float q = floor(uv.x * 4.0);
+      bar = q < 1.0 ? vec3(0.0) : q < 2.0 ? vec3(0.08) : q < 3.0 ? vec3(1.0) : vec3(0.0);
+    }
+    // Hue rotation in YIQ (hue slider centred = no shift).
+    vec3 yiq = mat3(0.299, 0.587, 0.114,
+                    0.596, -0.274, -0.322,
+                    0.211, -0.523, 0.312) * bar;
+    float ang = (u_hue - 0.5) * 1.5708;
+    float ca = cos(ang);
+    float sa = sin(ang);
+    vec3 rot = vec3(yiq.x, yiq.y * ca - yiq.z * sa, yiq.y * sa + yiq.z * ca);
+    col = mat3(1.0, 0.956, 0.619,
+               1.0, -0.272, -0.647,
+               1.0, -1.106, 1.703) * rot;
+    col *= 0.94 + u_beat * 0.06;
+  } else {
+    // Grid Test Pattern: alignment grid. Even divisions (density
+    // sets the count), brighter major lines every 4th, centre
+    // cross that flashes on the beat, centre ring, corner marks,
+    // outer frame. Hue tints the lines.
+    float divs = 16.0 * u_density;
+    vec2 aspect = vec2(divs, divs * u_res.y / u_res.x);
+    vec2 g = abs(fract(uv * aspect) - 0.5);
+    float minor = step(0.47, max(g.x, g.y));
+    vec2 g4 = abs(fract(uv * aspect * 0.25) - 0.5);
+    float major = step(0.46, max(g4.x, g4.y));
+    float cross = clamp(
+      (1.0 - smoothstep(0.0, 0.004, abs(uv.x - 0.5))) +
+      (1.0 - smoothstep(0.0, 0.004, abs(uv.y - 0.5))), 0.0, 1.0);
+    float ring = 1.0 - smoothstep(0.0, 0.008,
+      abs(length((uv - 0.5) * vec2(u_res.x / u_res.y, 1.0)) - 0.2));
+    float dcorner = min(min(length(uv - vec2(0.06, 0.06)), length(uv - vec2(0.94, 0.06))),
+      min(length(uv - vec2(0.06, 0.94)), length(uv - vec2(0.94, 0.94))));
+    float cmark = 1.0 - smoothstep(0.008, 0.014, dcorner);
+    float frame = step(0.985, max(abs(uv.x - 0.5), abs(uv.y - 0.5)) * 2.0);
+    float v = 0.08 + minor * 0.4 + major * 0.35 +
+      cross * (0.45 + u_beat * 0.5) + ring * 0.5 + cmark * 0.7 + frame * 0.8;
+    col = hsv2rgb(vec3(hue, 0.45, clamp(v, 0.0, 1.0)));
   }
   outColor = vec4(col, 1.0);
 }
@@ -769,6 +871,54 @@ void main() {
 }
 `
 
+/** v0.8.1 — master controls pass: the Mixer knobs (hue,
+ *  brightness, strobe) as a final pass over the whole composite
+ *  mix, whatever source is on the layers. Speed is not a pixel
+ *  op — it is a clock (see masterTime in App.tsx) that scales the
+ *  time fed to every layer, so it is NOT applied here. Hue rotates
+ *  chroma in YIQ (0.5 = no shift), brightness is a plain gain
+ *  (1 = neutral), strobe is the same 6 Hz gate the kaleidoscope
+ *  used to apply to itself (0 = off). Scale stays
+ *  kaleidoscope-only and never reaches this pass. */
+const MASTER_FRAG = `#version 300 es
+precision highp float;
+out vec4 outColor;
+uniform sampler2D u_tex;
+uniform vec2 u_res;
+uniform float u_time;
+uniform float u_hue;        // 0..1, 0.5 = no shift
+uniform float u_brightness; // 0..1.5, 1 = neutral
+uniform float u_strobe;     // 0..1, 0 = off
+vec3 rgb2yiq(vec3 c) {
+  return vec3(
+    0.299 * c.r + 0.587 * c.g + 0.114 * c.b,
+    0.596 * c.r - 0.274 * c.g - 0.322 * c.b,
+    0.211 * c.r - 0.523 * c.g + 0.312 * c.b);
+}
+vec3 yiq2rgb(vec3 c) {
+  return vec3(
+    c.x + 0.956 * c.y + 0.619 * c.z,
+    c.x - 0.272 * c.y - 0.647 * c.z,
+    c.x - 1.106 * c.y + 1.703 * c.z);
+}
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_res;
+  vec3 col = texture(u_tex, uv).rgb;
+  float ang = (u_hue - 0.5) * 6.2831853;
+  vec3 yiq = rgb2yiq(col);
+  float ca = cos(ang), sa = sin(ang);
+  yiq.yz = mat2(ca, sa, -sa, ca) * yiq.yz;
+  col = yiq2rgb(yiq);
+  col *= u_brightness;
+  col *= 1.0 - step(0.5, fract(u_time * 6.0)) * u_strobe;
+  outColor = vec4(col, 1.0);
+}
+`
+
+const MASTER_UNIFORMS = [
+  'u_tex', 'u_res', 'u_time', 'u_hue', 'u_brightness', 'u_strobe',
+]
+
 const BUILTIN_UNIFORMS = [
   'u_time', 'u_speed', 'u_hue', 'u_scale', 'u_brightness', 'u_strobe',
   'u_bass', 'u_mid', 'u_treble', 'u_beat', 'u_res',
@@ -867,6 +1017,8 @@ export class VisualRenderer {
   private compU: Record<string, WebGLUniformLocation | null> = {}
   private blitProg: WebGLProgram
   private blitU: Record<string, WebGLUniformLocation | null> = {}
+  private masterProg: WebGLProgram
+  private masterU: Record<string, WebGLUniformLocation | null> = {}
   /** v0.6: explicit render-size override = the canvas size. When
    *  set, the mix is rendered at canvas size, not at UI size. */
   private renderOverride: { w: number; h: number } | null = null
@@ -894,6 +1046,12 @@ export class VisualRenderer {
   private masterW = 0
   private masterH = 0
   private masterWrite = 0
+  /** v0.8.1 — master controls pass (hue / brightness / strobe
+   *  over the whole mix): single texture + FBO at canvas size. */
+  private masterCtlTex: WebGLTexture | null = null
+  private masterCtlFbo: WebGLFramebuffer | null = null
+  private masterCtlW = 0
+  private masterCtlH = 0
   private isfCache = new Map<string, IsfProgram>()
   private lastTime = 0
   private frameIndex = 0
@@ -932,8 +1090,12 @@ export class VisualRenderer {
     this.compProg = this.link(VERT, COMP_FRAG)
     this.blitProg = this.link(VERT, BLIT_FRAG)
     this.mapProg = this.link(VERT, MAP_FRAG)
+    this.masterProg = this.link(VERT, MASTER_FRAG)
     for (const name of BUILTIN_UNIFORMS) {
       this.builtinU[name] = gl.getUniformLocation(this.builtinProg, name)
+    }
+    for (const name of MASTER_UNIFORMS) {
+      this.masterU[name] = gl.getUniformLocation(this.masterProg, name)
     }
 
     const buf = gl.createBuffer()
@@ -1142,11 +1304,21 @@ export class VisualRenderer {
     gl.useProgram(this.builtinProg)
     const u = this.builtinU
     gl.uniform1f(u.u_time, time)
-    gl.uniform1f(u.u_speed, params.speed)
-    gl.uniform1f(u.u_hue, params.hue)
+    // v0.8.1 — the Mixer knobs are master controls now, not
+    // kaleidoscope parameters: speed is the master clock (the
+    // time passed in here is already speed-scaled), and hue /
+    // brightness / strobe are applied once to the whole composite
+    // by applyMasterControls. Passing the knob values here too
+    // would apply them twice to this layer. Only scale stays
+    // kaleidoscope-only. The shader's own sound-reactive terms
+    // (bass zoom, treble hue wobble, beat brightness pulse) are
+    // untouched — that is the kaleidoscope's character, not the
+    // master knobs.
+    gl.uniform1f(u.u_speed, 1)
+    gl.uniform1f(u.u_hue, 0.5)
     gl.uniform1f(u.u_scale, params.scale)
-    gl.uniform1f(u.u_brightness, params.brightness)
-    gl.uniform1f(u.u_strobe, params.strobe)
+    gl.uniform1f(u.u_brightness, 1)
+    gl.uniform1f(u.u_strobe, 0)
     gl.uniform1f(u.u_bass, audio.bass)
     gl.uniform1f(u.u_mid, audio.mid)
     gl.uniform1f(u.u_treble, audio.treble)
@@ -1437,6 +1609,57 @@ export class VisualRenderer {
     )
     this.mixOutTex = this.masterTex[write]
     this.masterWrite = read
+  }
+
+  /** v0.8.1 — master controls pass: hue / brightness / strobe
+   *  from the raw Mixer knobs, over the whole composite mix
+   *  (after the master pedal chain, before present). The result
+   *  becomes mixOutTex, so presentFit / presentMapped and the
+   *  satellite tiles (readMixTile) all see the mastered mix.
+   *  `params` must be the raw knob values, NOT the audio-reactive
+   *  `eff` set: eff folds the audio level into brightness
+   *  (0.55x with no audio), which was designed for the
+   *  kaleidoscope shader — as a master it would dim every clip
+   *  and generator whenever the room goes quiet. Speed is not
+   *  handled here (it is the master clock in App.tsx).
+   *  All knobs neutral (hue 0.5, brightness 1, strobe 0) = a
+   *  no-op: the pass is skipped so the mix is pixel-identical
+   *  to before. */
+  applyMasterControls(params: Params, time: number) {
+    const src = this.mixOutTex ?? this.mixTex
+    if (!src) return
+    const { w, h } = this.sizeCanvas()
+    if (
+      Math.abs(params.hue - 0.5) < 0.001 &&
+      Math.abs(params.brightness - 1) < 0.001 &&
+      Math.abs(params.strobe) < 0.001
+    ) {
+      this.mixOutTex = src
+      return
+    }
+    const gl = this.gl
+    if (w !== this.masterCtlW || h !== this.masterCtlH || !this.masterCtlFbo) {
+      if (this.masterCtlTex) gl.deleteTexture(this.masterCtlTex)
+      if (this.masterCtlFbo) gl.deleteFramebuffer(this.masterCtlFbo)
+      this.masterCtlW = w
+      this.masterCtlH = h
+      this.masterCtlTex = this.makeTexture(w, h)
+      this.masterCtlFbo = this.makeFbo(this.masterCtlTex)
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.masterCtlFbo)
+    gl.viewport(0, 0, w, h)
+    gl.useProgram(this.masterProg)
+    const u = this.masterU
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, src)
+    gl.uniform1i(u.u_tex, 0)
+    gl.uniform2f(u.u_res, w, h)
+    gl.uniform1f(u.u_time, time)
+    gl.uniform1f(u.u_hue, params.hue)
+    gl.uniform1f(u.u_brightness, params.brightness)
+    gl.uniform1f(u.u_strobe, params.strobe)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    this.mixOutTex = this.masterCtlTex
   }
 
   /** Eyedropper (v0.6 Phase 2): read one pixel of the just-drawn
@@ -1768,8 +1991,23 @@ export class VisualRenderer {
       gl.activeTexture(gl.TEXTURE1)
       gl.bindTexture(gl.TEXTURE_2D, maskTex)
       gl.uniform1i(u.u_maskTex, 1)
+      // v0.8.1: homographyFromCorners returns ROW-major (h0..h8 in
+      // reading order), but uniformMatrix3fv with transpose=false
+      // expects COLUMN-major — WebGL forbids transpose=true. Passing
+      // the row-major array straight in uploaded H transposed, so the
+      // warp was the transpose of the intended one: for a flat quad
+      // H is near-symmetric and nobody noticed, but a dragged
+      // trapezoid warped the image somewhere else entirely — the
+      // picture's corners never landed on the handles. Transpose here
+      // so the shader's H is the intended one and the image pins to
+      // the handles.
       const homo = homographyFromCorners(s.corners)
-      gl.uniformMatrix3fv(u.u_homo, false, new Float32Array(homo))
+      const homoColMajor = [
+        homo[0], homo[3], homo[6],
+        homo[1], homo[4], homo[7],
+        homo[2], homo[5], homo[8],
+      ]
+      gl.uniformMatrix3fv(u.u_homo, false, new Float32Array(homoColMajor))
       const maskSourceId =
         s.mask.source === 'shape' ? 0 : s.mask.source === 'luma' ? 1 : 2
       gl.uniform1i(u.u_maskSource, maskSourceId)

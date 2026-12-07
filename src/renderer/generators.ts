@@ -3,10 +3,19 @@
 // File-free visuals, selectable per layer as source kind
 // 'generator' — a built-in source bank (Lines, Line Landscape,
 // Blobs, Spiral, Checkerboard, Gradient, Grid, Rings, Sine Wave,
-// Static, Solid Colour). One GEN_FRAG shader with a mode uniform;
-// params are speed / density / hue per generator, shown as sliders.
-// Sound-reactive where sensible: bass pumps scale, beat flashes,
-// treble shifts hue — the same FFT the kaleidoscope already gets.
+// Static, Solid Colour, TV Snow, Colour Bars, Grid Test Pattern).
+// One GEN_FRAG shader with a mode uniform; params are speed /
+// density / hue per generator, shown as sliders. Sound-reactive
+// where sensible: bass pumps scale, beat flashes, treble shifts
+// hue — the same FFT the kaleidoscope already gets.
+//
+// v0.8.1: TV Snow is the heavier, authentic untuned-TV version of
+// Static (which stays as flat per-frame noise) — coarse + fine
+// grain, slow vertical roll, occasional horizontal tear. Colour
+// Bars is the 7-bar broadcast test pattern (named "Colour Bars"
+// only — no standards-body terminology anywhere in the product).
+// Grid Test Pattern is the alignment grid: even divisions, centre
+// cross, corner marks.
 
 export type GeneratorId =
   | 'lines'
@@ -20,6 +29,9 @@ export type GeneratorId =
   | 'sinewave'
   | 'static'
   | 'solid'
+  | 'tvsnow'
+  | 'colourbars'
+  | 'gridtest'
 
 export type GeneratorParams = {
   /** Animation speed multiplier, 0..3. */
@@ -48,8 +60,11 @@ export const GENERATOR_DEFS: {
   { id: 'grid', label: 'Grid', description: 'A glowing grid — calibration-friendly.', mode: 6 },
   { id: 'rings', label: 'Rings', description: 'Concentric rings pulsing out from the centre.', mode: 7 },
   { id: 'sinewave', label: 'Sine Wave', description: 'Stacked sine ribbons.', mode: 8 },
-  { id: 'static', label: 'Static', description: 'TV static — pure VHS noise.', mode: 9 },
+  { id: 'static', label: 'Static', description: 'TV static — pure flat noise.', mode: 9 },
   { id: 'solid', label: 'Solid Colour', description: 'One flat colour (hue slider picks it).', mode: 10 },
+  { id: 'tvsnow', label: 'TV Snow', description: 'Untuned TV — heavy grain, slow roll, occasional tear.', mode: 11 },
+  { id: 'colourbars', label: 'Colour Bars', description: '7-bar broadcast test pattern, with pluge strip.', mode: 12 },
+  { id: 'gridtest', label: 'Grid Test Pattern', description: 'Alignment grid — divisions, centre cross, corner marks.', mode: 13 },
 ]
 
 export function generatorMode(id: GeneratorId): number {

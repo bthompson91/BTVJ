@@ -139,6 +139,7 @@ import {
   applyCompressorToLevels,
   createCompressorState,
   newPedal,
+  validPedalParams,
   type PedalInstance,
   type PedalType,
 } from './pedals'
@@ -327,6 +328,13 @@ function OutputView() {
               }
             }
           }
+          // v0.8.1 — master Speed sets clip playback rate here too
+          // (this window has its own video elements).
+          if (deck.kind === 'clip') {
+            const el = video.getVideo(slot)
+            const rate = Math.min(3, Math.max(0.25, s.masterParams?.speed ?? s.params.speed))
+            if (el && Math.abs(el.playbackRate - rate) > 0.01) el.playbackRate = rate
+          }
         })
         const inputs: DeckRenderInput[] = decks.map((deck, i) => {
           let shader: IsfShader | null = null
@@ -381,6 +389,9 @@ function OutputView() {
           : null
         renderer.renderCompositeToTexture(spec.xfade, spec.layers)
         renderer.applyMasterPedals(s.masterPedals ?? [], audio, time)
+        // v0.8.1 — global mixer: same master pass as the preview
+        // (raw knob values, so both windows match).
+        renderer.applyMasterControls(s.masterParams ?? s.params, time)
         if (eff && eff.surfaces.length > 0) {
           renderer.presentMapped(eff.surfaces, eff.testPattern)
         } else {
@@ -554,6 +565,9 @@ function ControlView() {
   decksRef.current = decks
   const compStateRef = useRef(createCompressorState())
   const lastTickRef = useRef(performance.now())
+  /** v0.8.1 — master clock (see the tick): integrates dt * speed
+   *  so the Speed knob drives the whole mix's animation rate. */
+  const masterTimeRef = useRef(0)
 
   // --- v0.6 Phase 2: animation / FFT / macros (animation.ts) ---
   const [animation, setAnimationState] = useState<AnimationState>(loadAnimation)
@@ -591,7 +605,7 @@ function ControlView() {
       return raw
         .filter((p): p is PedalInstance => !!p && typeof p === 'object' && typeof (p as PedalInstance).type === 'string')
         .slice(0, 8)
-        .map((p) => ({ id: typeof p.id === 'string' ? p.id : newPedal(p.type).id, type: p.type, enabled: p.enabled !== false, wet: typeof p.wet === 'number' ? p.wet : 1, params: { ...(p.params ?? {}) } }))
+        .map((p) => ({ id: typeof p.id === 'string' ? p.id : newPedal(p.type).id, type: p.type, enabled: p.enabled !== false, wet: typeof p.wet === 'number' ? p.wet : 1, params: validPedalParams(p.type as PedalType, p.params) }))
     } catch {
       return []
     }
@@ -695,10 +709,17 @@ function ControlView() {
 
   const setDeckPedalParam = useCallback(
     (deckIndex: number, id: string, key: string, value: number) => {
-      updateDeckPedal(deckIndex, id, (p) => ({
-        ...p,
-        params: { ...p.params, [key]: value },
-      }))
+      updateDeckPedal(deckIndex, id, (p) => {
+        // v0.8.1: never write a param the pedal no longer has — a
+        // stale MIDI binding for a removed knob (compressor attack,
+        // mask invert) must stay dead, not resurrect the param.
+        const def = PEDAL_DEFS.find((d) => d.type === p.type)
+        if (!def?.knobs.some((k) => k.key === key)) return p
+        return {
+          ...p,
+          params: { ...p.params, [key]: value },
+        }
+      })
     },
     [updateDeckPedal],
   )
@@ -1326,7 +1347,10 @@ function ControlView() {
       const now = performance.now()
       const dt = Math.min(0.1, (now - lastTickRef.current) / 1000)
       lastTickRef.current = now
-      const time = (now - startRef.current) / 1000
+      // Wall time: animation LFOs and the tap clock still run on
+      // this. The time the layers render with is the master clock
+      // (defined below, once the Speed knob is known) — v0.8.1.
+      const wallTime = (now - startRef.current) / 1000
       const raw = audio.levelsRef.current
       // JS-side compressor: envelope follower on the audio levels,
       // before they reach any shader (see pedals.ts). The GLSL
@@ -1442,13 +1466,35 @@ function ControlView() {
         animationRef.current,
         decksRef.current,
         installedRef.current,
-        { time, secondsPerBeat, audio: aud, clipProgress, baseNorm },
+        { time: wallTime, secondsPerBeat, audio: aud, clipProgress, baseNorm },
       )
       // Palette drives hue (after animation — the palette wins).
       if (pal.drivesHue && pal.colours.length > 0) {
         overrides.params.hue = hexToHue(pal.colours[pal.current] ?? pal.colours[0])
       }
       const p: Params = { ...paramsRef.current, ...overrides.params }
+      // v0.8.1 — global mixer, part 1: Speed is a master clock.
+      // It integrates dt * speed into master time, which is the
+      // time every layer renders with from here down (shaders,
+      // generators, ISF, pedals, wobble) — so Speed now drives the
+      // whole mix, not just the kaleidoscope. The clock only ever
+      // moves forward, so turning the knob never jumps the
+      // picture; Speed 0 freezes the animation.
+      masterTimeRef.current += dt * p.speed
+      const time = masterTimeRef.current
+      // v0.8.1 — global mixer, part 2: Speed also sets clip
+      // playback rate (clips are muted, so there is no pitch to
+      // worry about). Cameras are live and shader/generator
+      // sources take the clock, so clips are the only source that
+      // needs this. Clamped to 0.25x so Speed 0 slows the clip
+      // instead of pausing it.
+      decksRef.current.forEach((deck, i) => {
+        if (deck.kind !== 'clip') return
+        const el = video.getVideo(i)
+        if (!el) return
+        const rate = Math.min(3, Math.max(0.25, p.speed))
+        if (Math.abs(el.playbackRate - rate) > 0.01) el.playbackRate = rate
+      })
       const eff: Params = {
         speed: p.speed,
         hue: (p.hue + aud.treble * 0.25) % 1,
@@ -1541,6 +1587,10 @@ function ControlView() {
       mixRenderer.renderCompositeToTexture(spec.xfade, spec.layers)
       // v0.6 Phase 2: master chain over the whole composite.
       mixRenderer.applyMasterPedals(masterPedalsRef.current, aud, time)
+      // v0.8.1 — global mixer, part 3: hue / brightness / strobe
+      // from the raw Mixer knobs, over the whole composite
+      // (speed already drove the clock above).
+      mixRenderer.applyMasterControls(p, time)
       if (mapEff && mapEff.surfaces.length > 0) {
         mixRenderer.presentMapped(mapEff.surfaces, mapEff.testPattern)
       } else {
@@ -1675,6 +1725,7 @@ function ControlView() {
       }) as [DeckState, DeckState, DeckState, DeckState]
       const state: VisualState = {
         params: eff,
+        masterParams: p,
         audio: aud,
         time,
         shaderId: deckStates[0].shaderId,
@@ -2249,15 +2300,26 @@ function ControlView() {
     <div className="app">
       <header className="deck-header">
         <div className="tape-slot" aria-hidden><span className="tape-label">BTVJ • VHS</span></div>
-        <h1>BTVJ <span className="version">v0.8.0</span></h1>
+        <h1>BTVJ <span className="version">v0.8.1</span></h1>
         <span className="hint">
           {hasBridge ? 'Electron' : 'Browser preview — output window, MIDI + mic still work, NDI needs the app'}
         </span>
         <span className="deck-status">
-          <span><span className="led led-red rec-blink" />REC</span>
-          <span><span className="led led-green" />SP</span>
-          <span><span className="led led-amber" />HI-FI</span>
+          {/* v0.8.1: LEDs show real state only. REC lights (and
+              blinks) while a recording is actually running; SP and
+              HI-FI have no such state in BTVJ, so their lamps stay
+              dark instead of glowing all the time. */}
+          <span><span className={recorder.recording ? 'led led-red rec-blink' : 'led'} />REC</span>
+          <span><span className="led" />SP</span>
+          <span><span className="led" />HI-FI</span>
         </span>
+        <button
+          className="settings-button tap-header"
+          onClick={tempo.tap}
+          title="Tap tempo — tap on the beat. Same clock as the Tempo — Tap BPM panel below."
+        >
+          ♩ TAP {tempo.bpm ? `${tempo.bpm} BPM` : '–––'}
+        </button>
         {satelliteStatus?.running && (
           <span
             className="deck-status"
@@ -2296,6 +2358,20 @@ function ControlView() {
             </button>
             <button className="settings-button" onClick={() => setView('lab')}>
               🎛 FX Lab
+            </button>
+            <button
+              className="settings-button"
+              onClick={() => {
+                setView('settings')
+                // Settings mounts on the view switch — scroll to the
+                // library once it is there.
+                window.setTimeout(() => {
+                  document.getElementById('shader-library')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                }, 80)
+              }}
+              title="Shader Library — browse Ghost Arcade shaders and install them into BTVJ"
+            >
+              📼 Shaders
             </button>
             <button className="settings-button" onClick={() => setView('settings')}>
               ⚙ Settings
@@ -2945,7 +3021,7 @@ function ControlView() {
 
         <section className="panel mixer-panel">
           <h2>Parameters — Mixer</h2>
-          <p className="note">Built-in shader parameters — shared by both decks, used whenever a deck runs the Built-in Kaleidoscope shader.</p>
+          <p className="note">Master controls — Speed, Hue, Brightness and Strobe shape the whole mix, whatever is on the layers (kaleidoscope, generators, clips, camera, installed shaders). Scale only affects the built-in kaleidoscope.</p>
           <div className="mixer-strips">
           {PARAM_DEFS.map((def) => {
             const boundCc = Object.entries(midi.mappings).find(
@@ -3265,7 +3341,7 @@ function ControlView() {
           </p>
         </section>
 
-        <section className="panel library-panel">
+        <section className="panel library-panel" id="shader-library">
           <h2>Shader Library — Ghost Arcade</h2>
           <p className="note">
             Browse the Ghost Arcade shader library and install straight into
@@ -4856,6 +4932,7 @@ function ControlView() {
               {masterPedals.length === 0 && ' — master chain empty, mix passes through clean.'}
             </span>
           </div>
+          <div className="pedal-grid">
           {masterPedals.map((pedal, idx) => (
             <PedalRow
               key={pedal.id}
@@ -4887,6 +4964,7 @@ function ControlView() {
               onRemove={() => setMasterPedals(masterPedals.filter((p) => p.id !== pedal.id))}
             />
           ))}
+          </div>
         </section>
 
         <section className="panel palette-panel">
@@ -5419,8 +5497,12 @@ function IsfInputRow({
   )
 }
 
-/** One pedal in the chain: bypass, wet/dry, knobs (MIDI-learnable),
- *  reorder and remove. */
+/** One pedal in the chain — a square stompbox (v0.8.1): 3 knobs
+ *  across the top, a black footswitch filling the bottom half.
+ *  The footswitch toggles bypass; the LED shows the state. Wet/dry
+ *  ("Mix") stays as a slim slider between knobs and switch. MIDI
+ *  Learn still works per knob (tiny Learn button under each dial).
+ *  Reorder / remove live in the label row. */
 function PedalRow({
   pedal,
   index,
@@ -5449,11 +5531,13 @@ function PedalRow({
   const wetTarget = `pedal:${pedal.id}:wet`
   const wetCc = Object.entries(midi.mappings).find(([, key]) => key === wetTarget)?.[0]
   const wetLearning = midi.learnTarget === wetTarget
+  const fmt = (knob: { step?: number }, value: number) =>
+    (knob.step ?? 0) >= 1 ? String(Math.round(value)) : value.toFixed(2)
   return (
     <div className={`pedal-row pedal-${pedal.type} ${pedal.enabled ? 'pedal-on' : 'pedal-off'}`}>
-      <div className="row">
+      <div className="pedal-head">
         <span className="pedal-led" aria-hidden />
-        <strong className="pedal-label">
+        <strong className="pedal-label" title={def.description}>
           {index + 1}. {def.label}
         </strong>
         {def.kind === 'video' && (
@@ -5461,80 +5545,88 @@ function PedalRow({
             VIDEO FX
           </span>
         )}
-        <label className="toggle" title="Footswitch — click to bypass / engage">
-          <input
-            type="checkbox"
-            checked={pedal.enabled}
-            onChange={(e) => onToggle(e.target.checked)}
-            aria-label={`${def.label} bypass`}
-          />{' '}
-          {pedal.enabled ? 'On' : 'Bypassed'}
-        </label>
-        <button disabled={isFirst} onClick={() => onMove(-1)} title="Move earlier in the chain">↑</button>
-        <button disabled={isLast} onClick={() => onMove(1)} title="Move later in the chain">↓</button>
-        <button onClick={onRemove}>Remove</button>
+        <span className="pedal-mini-btns">
+          <button className="pedal-mini" disabled={isFirst} onClick={() => onMove(-1)} title="Move earlier in the chain">↑</button>
+          <button className="pedal-mini" disabled={isLast} onClick={() => onMove(1)} title="Move later in the chain">↓</button>
+          <button className="pedal-mini" onClick={onRemove} title="Remove pedal">✕</button>
+        </span>
       </div>
-      <p className="note">{def.description}</p>
-      <div className="param-row">
-        <label>Wet / dry</label>
+      <div className="pedal-knobs">
+        {def.knobs.map((knob) => {
+          const target = `pedal:${pedal.id}:${knob.key}`
+          const boundCc = Object.entries(midi.mappings).find(([, key]) => key === target)?.[0]
+          const learning = midi.learnTarget === target
+          const value = pedal.params[knob.key] ?? knob.default
+          return (
+            <div className="pedal-knob" key={knob.key}>
+              <span className="pedal-knob-label">{knob.label}</span>
+              <input
+                type="range"
+                min={knob.min}
+                max={knob.max}
+                step={knob.step ?? (knob.max - knob.min) / 100}
+                value={value}
+                onChange={(e) => onParam(knob.key, Number(e.target.value))}
+                aria-label={`${def.label} ${knob.label}`}
+              />
+              <span className="pedal-knob-value">{fmt(knob, value)}</span>
+              {boundCc !== undefined ? (
+                <button
+                  className="pedal-learn bound"
+                  title={`CC ${boundCc} bound — click to clear`}
+                  onClick={() => midi.clearMapping(Number(boundCc))}
+                >
+                  CC {boundCc} ✕
+                </button>
+              ) : (
+                <button
+                  className={learning ? 'pedal-learn active' : 'pedal-learn'}
+                  onClick={() => midi.setLearnTarget(learning ? null : target)}
+                  title="MIDI Learn: click, then move a knob/fader"
+                >
+                  {learning ? 'Move a knob…' : 'Learn'}
+                </button>
+              )}
+            </div>
+          )
+        })}
+      </div>
+      <div className="pedal-mix">
+        <label>Mix</label>
         <input
           type="range" min={0} max={1} step={0.01} value={pedal.wet}
           onChange={(e) => onWet(Number(e.target.value))}
+          aria-label={`${def.label} wet/dry mix`}
         />
         <span className="value">{pedal.wet.toFixed(2)}</span>
-        <button
-          className={wetLearning ? 'learn active' : 'learn'}
-          onClick={() => midi.setLearnTarget(wetLearning ? null : wetTarget)}
-          title="MIDI Learn: click, then move a knob/fader"
-        >
-          {wetLearning ? 'Move a knob…' : 'Learn'}
-        </button>
-        {wetCc !== undefined && (
+        {wetCc !== undefined ? (
           <button
-            className="unbind"
+            className="pedal-learn bound"
             title={`CC ${wetCc} bound — click to clear`}
             onClick={() => midi.clearMapping(Number(wetCc))}
           >
             CC {wetCc} ✕
           </button>
+        ) : (
+          <button
+            className={wetLearning ? 'pedal-learn active' : 'pedal-learn'}
+            onClick={() => midi.setLearnTarget(wetLearning ? null : wetTarget)}
+            title="MIDI Learn: click, then move a knob/fader"
+          >
+            {wetLearning ? 'Move a knob…' : 'Learn'}
+          </button>
         )}
       </div>
-      {def.knobs.map((knob) => {
-        const target = `pedal:${pedal.id}:${knob.key}`
-        const boundCc = Object.entries(midi.mappings).find(([, key]) => key === target)?.[0]
-        const learning = midi.learnTarget === target
-        const value = pedal.params[knob.key] ?? knob.default
-        return (
-          <div className="param-row" key={knob.key}>
-            <label>{knob.label}</label>
-            <input
-              type="range"
-              min={knob.min}
-              max={knob.max}
-              step={knob.step ?? (knob.max - knob.min) / 100}
-              value={value}
-              onChange={(e) => onParam(knob.key, Number(e.target.value))}
-            />
-            <span className="value">{value.toFixed(2)}</span>
-            <button
-              className={learning ? 'learn active' : 'learn'}
-              onClick={() => midi.setLearnTarget(learning ? null : target)}
-              title="MIDI Learn: click, then move a knob/fader"
-            >
-              {learning ? 'Move a knob…' : 'Learn'}
-            </button>
-            {boundCc !== undefined && (
-              <button
-                className="unbind"
-                title={`CC ${boundCc} bound — click to clear`}
-                onClick={() => midi.clearMapping(Number(boundCc))}
-              >
-                CC {boundCc} ✕
-              </button>
-            )}
-          </div>
-        )
-      })}
+      <button
+        type="button"
+        className="pedal-switch"
+        aria-pressed={pedal.enabled}
+        aria-label={`${def.label} footswitch — ${pedal.enabled ? 'engaged, click to bypass' : 'bypassed, click to engage'}`}
+        title="Footswitch — click to bypass / engage"
+        onClick={() => onToggle(!pedal.enabled)}
+      >
+        {pedal.enabled ? 'ON' : 'BYPASSED'}
+      </button>
     </div>
   )
 }
@@ -6019,21 +6111,23 @@ function DeckCard({
           {deck.pedals.length === 0 && ' — chain empty, picture passes through clean.'}
         </span>
       </div>
-      {deck.pedals.map((pedal, idx) => (
-        <PedalRow
-          key={pedal.id}
-          pedal={pedal}
-          index={idx}
-          isFirst={idx === 0}
-          isLast={idx === deck.pedals.length - 1}
-          midi={midi}
-          onToggle={(enabled) => onTogglePedal(pedal.id, enabled)}
-          onWet={(wet) => onWetPedal(pedal.id, wet)}
-          onParam={(key, value) => onPedalParam(pedal.id, key, value)}
-          onMove={(dir) => onMovePedal(pedal.id, dir)}
-          onRemove={() => onRemovePedal(pedal.id)}
-        />
-      ))}
+      <div className="pedal-grid">
+        {deck.pedals.map((pedal, idx) => (
+          <PedalRow
+            key={pedal.id}
+            pedal={pedal}
+            index={idx}
+            isFirst={idx === 0}
+            isLast={idx === deck.pedals.length - 1}
+            midi={midi}
+            onToggle={(enabled) => onTogglePedal(pedal.id, enabled)}
+            onWet={(wet) => onWetPedal(pedal.id, wet)}
+            onParam={(key, value) => onPedalParam(pedal.id, key, value)}
+            onMove={(dir) => onMovePedal(pedal.id, dir)}
+            onRemove={() => onRemovePedal(pedal.id)}
+          />
+        ))}
+      </div>
     </div>
   )
 }

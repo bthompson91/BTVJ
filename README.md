@@ -690,6 +690,69 @@ Gamepad API polling code runs clean with no pad connected. The
 camera pass is skipped entirely when a layer's camera is at
 identity, so unpatched layers cost nothing.
 
+## v0.8.1 — Corner pinning actually pins, pedals are stompboxes
+
+Dragging a corner handle in Map mode now trapezoids the image
+itself — the picture's corners land on the handles. This was a
+real bug, not a feel thing: the homography matrix was uploaded
+to the shader in row-major order, but `uniformMatrix3fv` wants
+column-major, so the warp the GPU ran was the *transpose* of the
+intended one. Flat quads are near-symmetric, so nobody noticed;
+a dragged trapezoid warped the picture somewhere else entirely.
+Fixed by transposing the matrix on upload (WebGL forbids
+`transpose=true`).
+
+Pedals are real stompboxes now: every pedal is a square card
+with exactly 3 knobs across the top and a black footswitch
+filling the bottom half (press it to bypass/engage). Every pedal
+type was cut to its 3 most useful controls — compressor is now
+Threshold / Ratio / Speed (one Speed knob drives attack +
+release together: fast = snappy, slow = smooth), mask lost its
+Invert, and the one- and two-knob video FX gained their missing
+third knob (chroma Edge/Green, blur Bright/Soft, pixelate
+Aspect/Offset, posterize Dither/Gamma, invert Solarize/
+Saturation, vignette Size/Feather, huesat Bright; distortion,
+overdrive and bitcrusher gained Level, delay gained Level,
+chorus gained Mix). Old saves carrying removed params still
+load — unknown params are ignored, never crash, never come back.
+Full knob list per type: distortion Drive/Tone/Level, overdrive
+Drive/Tone/Level, bitcrusher Bits/Hold/Level, delay Feedback/
+Time/Level, chorus Rate/Depth/Mix, flanger Rate/Depth/Feedback,
+phaser Rate/Depth/Stages, compressor Threshold/Ratio/Speed, VHS
+Jitter/Dropout/Noise, chroma Amount/Edge/Green, blur Amount/
+Bright/Soft, pixelate Size/Aspect/Offset, posterize Levels/
+Dither/Gamma, invert Amount/Solarize/Saturation, vignette Amount/
+Size/Feather, scanlines Scanlines/Curve/Flicker, huesat Hue/
+Saturation/Bright, mask Shape/Feather/Size.
+
+Also in this version: the header REC lamp only lights while a
+recording is actually running (SP and HI-FI lamps stay dark —
+BTVJ has no such modes, so they no longer glow all the time);
+a ♩ TAP button in the top bar taps the same tempo clock as the
+Tempo panel and shows the BPM; a 📼 Shaders button in the header
+jumps straight to the Shader Library in Settings (it was buried
+there); and three new generators — TV Snow (heavy untuned-TV
+static with roll and tear — Static stays as flat noise), Colour
+Bars (the 7-bar broadcast test pattern with pluge strip), and
+Grid Test Pattern (alignment grid with centre cross, ring and
+corner marks).
+
+The Mixer is global now. Speed, Hue, Brightness and Strobe used
+to drive only the built-in kaleidoscope; they are master
+controls over the whole mix — generators, clips, camera,
+installed shaders, everything. Speed is a master clock (it
+scales the time every layer animates with, and sets clip
+playback rate, clamped 0.25x–3x); Hue, Brightness and Strobe run
+as one final pass over the composite, after the master pedal
+chain, so the preview, the output window and the satellite tiles
+all see the same mastered mix. The kaleidoscope no longer
+applies those four itself, so nothing is ever double-applied —
+its own sound-reactive character (bass zoom, treble hue wobble,
+beat brightness pulse) is untouched, and Scale stays
+kaleidoscope-only. With the knobs at their defaults the master
+pass is skipped entirely, so the mix is pixel-identical to
+before. MIDI Learn on the mixer knobs now moves the master.
+
 ## v0.8 — Satellite Screens
 
 Turn a pile of spare phones, tablets and laptops into one big

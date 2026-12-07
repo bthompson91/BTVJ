@@ -7,7 +7,7 @@
 // localStorage (btvj.pedalPresets); they are performance data, not
 // files in the repo.
 
-import { newPedal, type PedalInstance } from './pedals'
+import { newPedal, validPedalParams, type PedalInstance, type PedalType } from './pedals'
 
 export type PedalPreset = {
   id: string
@@ -35,7 +35,7 @@ function validPedals(raw: unknown): PedalInstance[] {
       type: p.type,
       enabled: p.enabled !== false,
       wet: typeof p.wet === 'number' ? Math.min(1, Math.max(0, p.wet)) : 1,
-      params: { ...(p.params ?? {}) },
+      params: validPedalParams(p.type as PedalType, p.params),
     }))
 }
 

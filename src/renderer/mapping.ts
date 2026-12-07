@@ -291,6 +291,11 @@ export function saveMapping(m: MappingState) {
  * (TL, TR, BR, BL). Solved by direct linear transform with h[8]=1
  * and an 8x8 Gaussian elimination. Returns the identity if the
  * corners are degenerate (e.g. three corners collinear).
+ * NOTE: row-major. uniformMatrix3fv with transpose=false wants
+ * column-major (and WebGL forbids transpose=true), so a caller
+ * uploading this to a shader MUST transpose it first — uploading
+ * it straight transposes the warp and the image no longer pins to
+ * the corners (v0.8.1 bug: dragged trapezoids warped wrong).
  */
 export function homographyFromCorners(
   corners: [MapCorner, MapCorner, MapCorner, MapCorner],
