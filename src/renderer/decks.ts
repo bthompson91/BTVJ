@@ -192,7 +192,6 @@ function validPedals(raw: unknown): PedalInstance[] {
       id: typeof p.id === 'string' ? p.id : newPedal(p.type).id,
       type: p.type,
       enabled: p.enabled !== false,
-      wet: typeof p.wet === 'number' ? Math.min(1, Math.max(0, p.wet)) : 1,
       params: validPedalParams(p.type as PedalType, p.params),
     }))
 }

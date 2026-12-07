@@ -98,7 +98,7 @@ void main() {
 `
 
 // Pedalboard post pass. One program, up to 8 pedal slots; the chain
-// (type / on / wet / p0..p3 per slot) arrives as uniform arrays, so
+// (type / on / p0..p3 per slot) arrives as uniform arrays, so
 // reordering or retweaking a pedal never recompiles the shader.
 // Pedal type ids: 1 distortion, 2 overdrive, 3 bitcrusher, 4 delay,
 // 5 chorus, 6 flanger, 7 phaser, 8 compressor, 9 vhs, 10 chroma,
@@ -119,7 +119,6 @@ uniform float u_beat;
 uniform float u_level;
 uniform int u_pedalType[8];
 uniform float u_pedalOn[8];
-uniform float u_pedalWet[8];
 uniform float u_pedalP0[8];
 uniform float u_pedalP1[8];
 uniform float u_pedalP2[8];
@@ -317,9 +316,8 @@ void main() {
   vec2 uv = gl_FragCoord.xy / u_res;
   vec4 col = texture(u_scene, uv);
   for (int i = 0; i < 8; i++) {
-    if (u_pedalOn[i] < 0.5 || u_pedalWet[i] <= 0.0 || u_pedalType[i] == 0) continue;
-    vec4 eff = applyPedal(u_pedalType[i], col, uv, u_pedalP0[i], u_pedalP1[i], u_pedalP2[i], u_pedalP3[i]);
-    col = mix(col, eff, u_pedalWet[i]);
+    if (u_pedalOn[i] < 0.5 || u_pedalType[i] == 0) continue;
+    col = applyPedal(u_pedalType[i], col, uv, u_pedalP0[i], u_pedalP1[i], u_pedalP2[i], u_pedalP3[i]);
   }
   outColor = col;
 }
@@ -927,7 +925,7 @@ const BUILTIN_UNIFORMS = [
 const POST_UNIFORMS = [
   'u_scene', 'u_feedback', 'u_time', 'u_res',
   'u_bass', 'u_mid', 'u_treble', 'u_beat', 'u_level',
-  'u_pedalType', 'u_pedalOn', 'u_pedalWet',
+  'u_pedalType', 'u_pedalOn',
   'u_pedalP0', 'u_pedalP1', 'u_pedalP2', 'u_pedalP3',
 ]
 
@@ -1540,7 +1538,6 @@ export class VisualRenderer {
 
     const type = new Int32Array(8)
     const on = new Float32Array(8)
-    const wet = new Float32Array(8)
     const p0 = new Float32Array(8)
     const p1 = new Float32Array(8)
     const p2 = new Float32Array(8)
@@ -1549,7 +1546,6 @@ export class VisualRenderer {
       const [a, b, c, d] = pedalKnobValues(pedal)
       type[i] = PEDAL_TYPE_ID[pedal.type]
       on[i] = pedal.enabled ? 1 : 0
-      wet[i] = pedal.wet
       p0[i] = a
       p1[i] = b
       p2[i] = c
@@ -1557,7 +1553,6 @@ export class VisualRenderer {
     })
     gl.uniform1iv(this.postU.u_pedalType, type)
     gl.uniform1fv(this.postU.u_pedalOn, on)
-    gl.uniform1fv(this.postU.u_pedalWet, wet)
     gl.uniform1fv(this.postU.u_pedalP0, p0)
     gl.uniform1fv(this.postU.u_pedalP1, p1)
     gl.uniform1fv(this.postU.u_pedalP2, p2)

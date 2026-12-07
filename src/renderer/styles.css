@@ -904,24 +904,6 @@ input[type='checkbox'] { accent-color: var(--amber); width: 18px; height: 18px; 
 .pedal-learn.active { background: var(--amber); color: #111; }
 .pedal-learn.bound { color: var(--amber); }
 
-/* Slim wet/dry ("Mix") strip between knobs and footswitch. */
-.pedal-mix {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 6px;
-}
-
-.pedal-mix label { color: var(--cream); font-size: 10px; text-transform: uppercase; letter-spacing: 1px; }
-.pedal-mix input[type='range'] { flex: 1; min-width: 0; }
-.pedal-mix .value { font-size: 11px; }
-
-.pedal-mix input[type='range']::-webkit-slider-thumb {
-  width: 22px;
-  height: 22px;
-  margin-top: -9px;
-}
-
 /* Footswitch: a big black treadle filling the bottom half.
  * Engaged (pedal on) = pressed down; bypassed = raised. */
 .pedal-switch {

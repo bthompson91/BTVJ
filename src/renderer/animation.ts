@@ -9,7 +9,7 @@
 //   "param:speed" | "param:hue" | "param:scale" | "param:brightness" | "param:strobe"
 //   "crossfade"
 //   "layer:0:opacity" … "layer:3:opacity"
-//   "pedal:<pedalId>:<knob>" | "pedal:<pedalId>:wet"
+//   "pedal:<pedalId>:<knob>"
 //   "isf:<shaderId>:<inputName>"
 //
 // Animation is applied per frame in the App tick (see
@@ -291,7 +291,6 @@ export function resolveTarget(
       const pedal = d.pedals.find((p) => p.id === id)
       if (!pedal) continue
       const def = PEDAL_DEFS.find((x) => x.type === pedal.type)
-      if (key === 'wet') return { min: 0, max: 1, label: `${def?.label ?? pedal.type} wet/dry` }
       const knob = def?.knobs.find((k) => k.key === key)
       if (!knob) return null
       return { min: knob.min, max: knob.max, label: `${def?.label ?? pedal.type} ${knob.label}` }
@@ -321,7 +320,6 @@ export function listTargets(
     out.push({ group: `Layer ${'ABCD'[i]}`, id: `layer:${i}:opacity`, label: `Layer ${'ABCD'[i]} level` })
     for (const pedal of deck.pedals) {
       const def = PEDAL_DEFS.find((x) => x.type === pedal.type)
-      out.push({ group: `Layer ${'ABCD'[i]} pedals`, id: `pedal:${pedal.id}:wet`, label: `${def?.label ?? pedal.type} — wet/dry` })
       for (const knob of def?.knobs ?? []) {
         out.push({ group: `Layer ${'ABCD'[i]} pedals`, id: `pedal:${pedal.id}:${knob.key}`, label: `${def?.label ?? pedal.type} — ${knob.label}` })
       }

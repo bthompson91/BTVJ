@@ -605,7 +605,7 @@ function ControlView() {
       return raw
         .filter((p): p is PedalInstance => !!p && typeof p === 'object' && typeof (p as PedalInstance).type === 'string')
         .slice(0, 8)
-        .map((p) => ({ id: typeof p.id === 'string' ? p.id : newPedal(p.type).id, type: p.type, enabled: p.enabled !== false, wet: typeof p.wet === 'number' ? p.wet : 1, params: validPedalParams(p.type as PedalType, p.params) }))
+        .map((p) => ({ id: typeof p.id === 'string' ? p.id : newPedal(p.type).id, type: p.type, enabled: p.enabled !== false, params: validPedalParams(p.type as PedalType, p.params) }))
     } catch {
       return []
     }
@@ -948,7 +948,7 @@ function ControlView() {
   //   "crossfade" — the A/B fader
   //   "scene:next" / "scene:prev" / "scene:<id>" — fire a scene
   //   "overlay:toggle" — show/hide the text overlay
-  //   "pedal:<pedalId>:<param>" / "pedal:<pedalId>:wet" — any deck's pedals
+  //   "pedal:<pedalId>:<param>" — any deck's pedals
   //   "isf:<shaderId>:<input>" — ISF inputs
   // Scene/overlay targets fire on a hit (CC > 0.5, or any note-on).
   const fireMidiTarget = useCallback(
@@ -1068,10 +1068,6 @@ function ControlView() {
         if (deckIndex < 0) return
         const pedal = decksRef.current[deckIndex].pedals.find((p) => p.id === id)
         if (!pedal) return
-        if (key === 'wet') {
-          updateDeckPedal(deckIndex, id, { wet: normalised })
-          return
-        }
         const def = PEDAL_DEFS.find((d) => d.type === pedal.type)
         const knob = def?.knobs.find((k) => k.key === key)
         if (!knob) return
@@ -1454,7 +1450,7 @@ function ControlView() {
         } else if (target.startsWith('pedal:')) {
           const [, id, key] = target.split(':')
           const pedal = decksRef.current.flatMap((d) => d.pedals).find((p) => p.id === id)
-          value = key === 'wet' ? (pedal?.wet ?? 0) : (pedal?.params[key] ?? 0)
+          value = pedal?.params[key] ?? 0
         } else if (target.startsWith('isf:')) {
           const [, sid, name] = target.split(':')
           const v = isfValuesRef.current[sid]?.[name]
@@ -1531,8 +1527,7 @@ function ControlView() {
         const effPedals = deck.pedals.map((pd) => {
           const ov = overrides.pedalParams[pd.id]
           if (!ov) return pd
-          const { wet, ...knobs } = ov
-          return { ...pd, params: { ...pd.params, ...knobs }, wet: wet ?? pd.wet }
+          return { ...pd, params: { ...pd.params, ...ov } }
         })
         const effValues = active
           ? { ...(isfValuesRef.current[active.parsed.id] ?? {}), ...(overrides.isfValues[active.parsed.id] ?? {}) }
@@ -2300,7 +2295,7 @@ function ControlView() {
     <div className="app">
       <header className="deck-header">
         <div className="tape-slot" aria-hidden><span className="tape-label">BTVJ • VHS</span></div>
-        <h1>BTVJ <span className="version">v0.8.1</span></h1>
+        <h1>BTVJ <span className="version">v0.8.2</span></h1>
         <span className="hint">
           {hasBridge ? 'Electron' : 'Browser preview — output window, MIDI + mic still work, NDI needs the app'}
         </span>
@@ -2781,7 +2776,6 @@ function ControlView() {
                   persistDecks(next)
                 }}
                 onTogglePedal={(id, enabled) => updateDeckPedal(i, id, { enabled })}
-                onWetPedal={(id, wet) => updateDeckPedal(i, id, { wet })}
                 onPedalParam={(id, key, value) => setDeckPedalParam(i, id, key, value)}
                 onMovePedal={(id, dir) => {
                   pushUndo()
@@ -4944,9 +4938,6 @@ function ControlView() {
               onToggle={(enabled) =>
                 setMasterPedals(masterPedals.map((p) => (p.id === pedal.id ? { ...p, enabled } : p)))
               }
-              onWet={(wet) =>
-                setMasterPedals(masterPedals.map((p) => (p.id === pedal.id ? { ...p, wet } : p)))
-              }
               onParam={(key, value) =>
                 setMasterPedals(
                   masterPedals.map((p) =>
@@ -5510,7 +5501,6 @@ function PedalRow({
   isLast,
   midi,
   onToggle,
-  onWet,
   onParam,
   onMove,
   onRemove,
@@ -5521,16 +5511,12 @@ function PedalRow({
   isLast: boolean
   midi: ReturnType<typeof useMidi>
   onToggle: (enabled: boolean) => void
-  onWet: (wet: number) => void
   onParam: (key: string, value: number) => void
   onMove: (dir: -1 | 1) => void
   onRemove: () => void
 }) {
   const def = PEDAL_DEFS.find((d) => d.type === pedal.type)
   if (!def) return null
-  const wetTarget = `pedal:${pedal.id}:wet`
-  const wetCc = Object.entries(midi.mappings).find(([, key]) => key === wetTarget)?.[0]
-  const wetLearning = midi.learnTarget === wetTarget
   const fmt = (knob: { step?: number }, value: number) =>
     (knob.step ?? 0) >= 1 ? String(Math.round(value)) : value.toFixed(2)
   return (
@@ -5590,32 +5576,6 @@ function PedalRow({
             </div>
           )
         })}
-      </div>
-      <div className="pedal-mix">
-        <label>Mix</label>
-        <input
-          type="range" min={0} max={1} step={0.01} value={pedal.wet}
-          onChange={(e) => onWet(Number(e.target.value))}
-          aria-label={`${def.label} wet/dry mix`}
-        />
-        <span className="value">{pedal.wet.toFixed(2)}</span>
-        {wetCc !== undefined ? (
-          <button
-            className="pedal-learn bound"
-            title={`CC ${wetCc} bound — click to clear`}
-            onClick={() => midi.clearMapping(Number(wetCc))}
-          >
-            CC {wetCc} ✕
-          </button>
-        ) : (
-          <button
-            className={wetLearning ? 'pedal-learn active' : 'pedal-learn'}
-            onClick={() => midi.setLearnTarget(wetLearning ? null : wetTarget)}
-            title="MIDI Learn: click, then move a knob/fader"
-          >
-            {wetLearning ? 'Move a knob…' : 'Learn'}
-          </button>
-        )}
       </div>
       <button
         type="button"
@@ -5679,7 +5639,6 @@ function DeckCard({
   onUninstall,
   onAddPedal,
   onTogglePedal,
-  onWetPedal,
   onPedalParam,
   onMovePedal,
   onRemovePedal,
@@ -5730,7 +5689,6 @@ function DeckCard({
   onUninstall: (file: string) => void
   onAddPedal: (type: PedalType) => void
   onTogglePedal: (id: string, enabled: boolean) => void
-  onWetPedal: (id: string, wet: number) => void
   onPedalParam: (id: string, key: string, value: number) => void
   onMovePedal: (id: string, dir: -1 | 1) => void
   onRemovePedal: (id: string) => void
@@ -6121,7 +6079,6 @@ function DeckCard({
             isLast={idx === deck.pedals.length - 1}
             midi={midi}
             onToggle={(enabled) => onTogglePedal(pedal.id, enabled)}
-            onWet={(wet) => onWetPedal(pedal.id, wet)}
             onParam={(key, value) => onPedalParam(pedal.id, key, value)}
             onMove={(dir) => onMovePedal(pedal.id, dir)}
             onRemove={() => onRemovePedal(pedal.id)}

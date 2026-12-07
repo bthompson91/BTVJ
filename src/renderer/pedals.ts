@@ -30,7 +30,7 @@
 //                the GLSL stage compresses the picture's luminance)
 //
 // v0.4 — VIDEO FX pedals (ids 9-17). Same chain, same post pass,
-// same UI (add / bypass / wet-dry / knobs / MIDI Learn / persist).
+// same UI (add / bypass / knobs / MIDI Learn / persist).
 // They are picture effects, not audio DSP, so each def carries
 // kind: 'video' and the pedal label shows a VIDEO FX tag.
 //   vhs:        horizontal tracking jitter + dropout bands + noise
@@ -48,8 +48,9 @@
 // stompbox. The old 4th params are gone (compressor attack/release
 // became one Speed knob driving both; mask lost Invert). A pedal's
 // knobs are p0/p1/p2 in the post shader (p3 is always 0 now).
-// "wet" is the per-pedal mix (0 = bypassed signal, 1 = fully
-// effected); "enabled" is the bypass toggle (the footswitch).
+// Pedals run fully wet — there is no per-pedal mix knob (v0.8.2:
+// Brendan: 3 knobs per pedal, no extra Mix). "enabled" is the
+// bypass toggle (the footswitch).
 // Chain order is the order in the array.
 
 export type PedalType =
@@ -96,7 +97,6 @@ export type PedalInstance = {
   id: string
   type: PedalType
   enabled: boolean
-  wet: number // 0..1
   params: Record<string, number>
 }
 
@@ -338,7 +338,6 @@ export function newPedal(type: PedalType): PedalInstance {
     id: `${type}-${Date.now().toString(36)}-${Math.floor(Math.random() * 1000)}`,
     type,
     enabled: true,
-    wet: 1,
     params: defaultParams(type),
   }
 }

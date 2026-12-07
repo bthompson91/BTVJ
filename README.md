@@ -690,6 +690,10 @@ Gamepad API polling code runs clean with no pad connected. The
 camera pass is skipped entirely when a layer's camera is at
 identity, so unpatched layers cost nothing.
 
+## v0.8.2
+
+- Pedals: the extra per-pedal Mix slider is gone — exactly 3 knobs per pedal, no 4th control. Pedals run fully wet; the footswitch is the bypass. (Chorus keeps Mix as its third knob — it is one of the three.) Old saves load fine; any saved wet/dry value is ignored.
+
 ## v0.8.1 — Corner pinning actually pins, pedals are stompboxes
 
 Dragging a corner handle in Map mode now trapezoids the image
