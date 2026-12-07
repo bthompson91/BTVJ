@@ -35,6 +35,18 @@ import {
   type FitMode,
 } from './canvas'
 import {
+  DEFAULT_SATELLITE,
+  SATELLITE_MAX_ENCODES_PER_TICK,
+  loadSatellite,
+  saveSatellite,
+  satelliteJoinUrl,
+  satelliteTileUrl,
+  tileCount,
+  tileRect,
+  tileSendSize,
+  type SatelliteSettings,
+} from './satellite'
+import {
   GENERATOR_DEFS,
   type GeneratorId,
 } from './generators'
@@ -67,6 +79,7 @@ import {
   type TestPattern,
 } from './mapping'
 import { useTapTempo } from './tempo'
+import type { SatelliteStatus } from '../preload/preload'
 import { CAMERA_DEVICE_KEY, filePathToUrl, useVideoSources } from './video'
 import {
   computeFrameOverrides,
@@ -505,6 +518,26 @@ function ControlView() {
     setCanvasState(next)
     saveCanvas(next)
   }
+  // --- Satellite Screens (v0.8): fixed grid over the canvas, each
+  // tile streamed as MJPEG to a phone/tablet/laptop on the LAN ---
+  const [satellite, setSatelliteState] = useState<SatelliteSettings>(loadSatellite)
+  const satelliteRef = useRef(satellite)
+  satelliteRef.current = satellite
+  const setSatellite = useCallback((next: SatelliteSettings) => {
+    setSatelliteState(next)
+    saveSatellite(next)
+  }, [])
+  const [satelliteStatus, setSatelliteStatus] = useState<SatelliteStatus | null>(null)
+  const satelliteStatusRef = useRef<SatelliteStatus | null>(null)
+  satelliteStatusRef.current = satelliteStatus
+  // Encoder scratch: one offscreen 2D canvas reused for every
+  // tile, so encoding never allocates per frame.
+  const satTileCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const satEncodePendingRef = useRef(false)
+  const satNextEncodeRef = useRef(0)
+  const satRoundRobinRef = useRef(0)
+  const [satCopied, setSatCopied] = useState('')
+  const [satError, setSatError] = useState('')
   // --- Transitions (v0.6): per-layer runtime progress, driven in the tick ---
   const transitionsRef = useRef<TransitionRuntime[]>([
     newTransitionRuntime(), newTransitionRuntime(), newTransitionRuntime(), newTransitionRuntime(),
@@ -1105,6 +1138,51 @@ function ControlView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  // v0.8 Satellite Screens: poll the server status (~1 Hz) so the
+  // panel and the header indicator stay live. Cheap IPC, and the
+  // render loop reads the ref — never the state — so polling can
+  // never stall a frame.
+  useEffect(() => {
+    if (!hasBridge || !window.btvj) return
+    const btvj = window.btvj
+    void btvj.satelliteStatus().then(setSatelliteStatus).catch(() => undefined)
+    const id = window.setInterval(() => {
+      void btvj.satelliteStatus().then(setSatelliteStatus).catch(() => undefined)
+    }, 1000)
+    return () => window.clearInterval(id)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // v0.8 Satellite Screens: start / stop the built-in LAN server.
+  // A grid change while running just reconfigures the tile count
+  // (same port); a port change restarts it. Failures (e.g. port
+  // busy) surface in the status line, never as a crash.
+  const startSatellite = async (settings: SatelliteSettings) => {
+    const btvj = window.btvj
+    if (!hasBridge || !btvj) return
+    try {
+      setSatelliteStatus(await btvj.satelliteStart({ port: settings.port, tileCount: tileCount(settings) }))
+      setSatError('')
+    } catch (err) {
+      setSatelliteStatus((prev) => ({
+        ...(prev ?? { running: false, port: settings.port, lanIp: '', tileCount: tileCount(settings), clients: {}, totalClients: 0 }),
+        running: false,
+        port: settings.port,
+      }))
+      setSatError(`Could not start the server on port ${settings.port} — is something else already using it?`)
+      console.error('Satellite server failed to start:', err)
+    }
+  }
+  const stopSatellite = async () => {
+    const btvj = window.btvj
+    if (!hasBridge || !btvj) return
+    try {
+      setSatelliteStatus(await btvj.satelliteStop())
+    } catch (err) {
+      console.error('Satellite server failed to stop:', err)
+    }
+  }
+
   // Resolve each layer's shader id to a loaded shader (or an error).
   const activeA = useActiveShader(decks[0].shaderId, installed)
   const activeB = useActiveShader(decks[1].shaderId, installed)
@@ -1467,6 +1545,71 @@ function ControlView() {
         mixRenderer.presentMapped(mapEff.surfaces, mapEff.testPattern)
       } else {
         mixRenderer.presentFit()
+      }
+      // v0.8 Satellite Screens: read tiles from the canvas-size
+      // mix texture (mixRenderer.readMixTile) and push JPEGs to
+      // main for the MJPEG streams. The mix texture — not the
+      // screen-sized preview element — is the source, because the
+      // element collapses to 2x2 whenever the performance view is
+      // hidden (Settings, FX Lab) and satellites would go black.
+      // Throttled to the chosen fps; skipped entirely while a
+      // previous encode round is still pending, and capped at
+      // SATELLITE_MAX_ENCODES_PER_TICK tiles per round
+      // (round-robin over the grid) — streaming never stalls the
+      // main output, and the mix keeps running locally at full
+      // rate. Tiles are encoded one at a time (read, then toBlob,
+      // then send) because reusing the scratch canvas between
+      // tiles would clobber a not-yet-encoded draw.
+      {
+        const sat = satelliteRef.current
+        const st = satelliteStatusRef.current
+        const btvj = window.btvj
+        if (hasBridge && btvj && st?.running && !satEncodePendingRef.current && now >= satNextEncodeRef.current) {
+          satNextEncodeRef.current = now + 1000 / sat.fps
+          const total = tileCount(sat)
+          const budget = Math.min(total, SATELLITE_MAX_ENCODES_PER_TICK)
+          const tiles: number[] = []
+          for (let k = 0; k < budget; k++) {
+            tiles.push(((satRoundRobinRef.current + k) % total) + 1)
+          }
+          satRoundRobinRef.current = (satRoundRobinRef.current + budget) % total
+          let tileCanvas = satTileCanvasRef.current
+          if (!tileCanvas) {
+            tileCanvas = document.createElement('canvas')
+            satTileCanvasRef.current = tileCanvas
+          }
+          const ctx = tileCanvas.getContext('2d')
+          if (ctx) {
+            satEncodePendingRef.current = true
+            const encodeOne = (tile: number) =>
+              new Promise<void>((resolve) => {
+                const rect = tileRect(tile, sat, canvasRef.current.width, canvasRef.current.height)
+                const size = tileSendSize(rect)
+                tileCanvas!.width = size.w
+                tileCanvas!.height = size.h
+                if (!mixRenderer.readMixTile(rect, ctx, size.w, size.h)) {
+                  resolve()
+                  return
+                }
+                tileCanvas!.toBlob((blob) => {
+                  if (blob) {
+                    void blob.arrayBuffer().then((buf) => btvj.sendSatelliteFrame(tile, buf)).catch(() => undefined)
+                  }
+                  resolve()
+                }, 'image/jpeg', sat.quality)
+              })
+            void (async () => {
+              for (const tile of tiles) {
+                try {
+                  await encodeOne(tile)
+                } catch {
+                  /* one bad tile must not stop the rest */
+                }
+              }
+              satEncodePendingRef.current = false
+            })()
+          }
+        }
       }
       // v0.6 Phase 2 — cue monitor: the cued layer solo, NOT on
       // output (DJ headphone-cueing for video). The mix preview
@@ -2106,7 +2249,7 @@ function ControlView() {
     <div className="app">
       <header className="deck-header">
         <div className="tape-slot" aria-hidden><span className="tape-label">BTVJ • VHS</span></div>
-        <h1>BTVJ <span className="version">v0.7.0</span></h1>
+        <h1>BTVJ <span className="version">v0.8.0</span></h1>
         <span className="hint">
           {hasBridge ? 'Electron' : 'Browser preview — output window, MIDI + mic still work, NDI needs the app'}
         </span>
@@ -2115,6 +2258,14 @@ function ControlView() {
           <span><span className="led led-green" />SP</span>
           <span><span className="led led-amber" />HI-FI</span>
         </span>
+        {satelliteStatus?.running && (
+          <span
+            className="deck-status"
+            title={`Satellite Screens on ${satelliteStatus.lanIp}:${satelliteStatus.port} — ${satelliteStatus.totalClients} device${satelliteStatus.totalClients === 1 ? '' : 's'} connected`}
+          >
+            <span><span className="led led-green" />SAT {satelliteStatus.totalClients}</span>
+          </span>
+        )}
         {view === 'performance' && (
           <button
             className={`settings-button ${mapMode ? 'map-active' : ''}`}
@@ -3983,6 +4134,181 @@ function ControlView() {
           <p className="note">
             Electron spawns <code>crates/ndi-bridge</code> in the background when it exists.
             Until the NDI SDK is wired in, the helper is a stub that prints a TODO.
+          </p>
+        </section>
+
+        <section className="panel satellite-panel">
+          <h2>Satellite Screens — spare screens, one big display</h2>
+          <p className="note">
+            The canvas is sliced into a grid of tiles. Each old phone,
+            tablet or laptop on the same Wi-Fi network opens its tile
+            in a browser, fullscreen — arrange the screens in the
+            same grid and the pile becomes one big display. Built-in
+            server, LAN-only: nothing leaves your local network, no
+            cloud, no new service, no install on the satellite
+            devices — just a web page.
+          </p>
+          <div className="row">
+            <button
+              className={satelliteStatus?.running ? 'transport-stop' : 'transport-play'}
+              disabled={!hasBridge}
+              onClick={() => {
+                if (satelliteStatus?.running) void stopSatellite()
+                else void startSatellite(satellite)
+              }}
+            >
+              {satelliteStatus?.running ? '■ Stop satellite server' : '▶ Start satellite server'}
+            </button>
+            {satelliteStatus?.running && satellite.port !== satelliteStatus.port && (
+              <button onClick={() => void startSatellite(satellite)}>
+                ↻ Restart on port {satellite.port}
+              </button>
+            )}
+            <label>
+              Port{' '}
+              <input
+                type="number" min={1024} max={65535} step={1} value={satellite.port}
+                onChange={(e) => setSatellite({ ...satellite, port: Math.max(1024, Number(e.target.value) || 8931) })}
+                aria-label="Satellite server port"
+              />
+            </label>
+            <span className="status">
+              {satelliteStatus?.running
+                ? `● Running — ${satelliteStatus.totalClients} device${satelliteStatus.totalClients === 1 ? '' : 's'} connected, ${tileCount(satellite)} tile${tileCount(satellite) === 1 ? '' : 's'}`
+                : hasBridge
+                  ? 'Server off'
+                  : 'Needs the Electron app (not a plain browser tab).'}
+            </span>
+          </div>
+          {satError && <p className="error">⚠ {satError}</p>}
+          {satelliteStatus?.running && (
+            <div className="row">
+              <span className="status">
+                Join: <code>{satelliteJoinUrl(satelliteStatus.lanIp, satelliteStatus.port)}</code>
+              </span>
+              <button
+                onClick={() => {
+                  const url = satelliteJoinUrl(satelliteStatus.lanIp, satelliteStatus.port)
+                  const done = () => {
+                    setSatCopied('Join link copied.')
+                    window.setTimeout(() => setSatCopied(''), 2000)
+                  }
+                  if (navigator.clipboard?.writeText) {
+                    void navigator.clipboard.writeText(url).then(done).catch(() => setSatCopied('Copy failed — select the link text instead.'))
+                  } else {
+                    setSatCopied('Copy failed — select the link text instead.')
+                  }
+                }}
+              >
+                Copy join link
+              </button>
+              {satCopied && <span className="status">{satCopied}</span>}
+            </div>
+          )}
+          <div className="param-row">
+            <label>Tile grid</label>
+            <label>
+              Cols{' '}
+              <input
+                type="number" min={1} max={4} step={1} value={satellite.cols}
+                onChange={(e) => {
+                  const next = { ...satellite, cols: Math.min(4, Math.max(1, Number(e.target.value) || 1)) }
+                  setSatellite(next)
+                  if (satelliteStatus?.running) void startSatellite(next)
+                }}
+                aria-label="Tile grid columns"
+              />
+            </label>
+            <label>
+              Rows{' '}
+              <input
+                type="number" min={1} max={4} step={1} value={satellite.rows}
+                onChange={(e) => {
+                  const next = { ...satellite, rows: Math.min(4, Math.max(1, Number(e.target.value) || 1)) }
+                  setSatellite(next)
+                  if (satelliteStatus?.running) void startSatellite(next)
+                }}
+                aria-label="Tile grid rows"
+              />
+            </label>
+            <span className="status">
+              {satellite.cols} × {satellite.rows} = {tileCount(satellite)} tile{tileCount(satellite) === 1 ? '' : 's'} over the {canvasState.width} × {canvasState.height} canvas. Tile 1 is top-left, numbered row-major.
+            </span>
+          </div>
+          <div
+            className="sat-grid"
+            style={{ gridTemplateColumns: `repeat(${satellite.cols}, 1fr)` }}
+            aria-label={`Tile grid preview, ${satellite.cols} by ${satellite.rows}`}
+          >
+            {Array.from({ length: tileCount(satellite) }, (_, i) => i + 1).map((n) => (
+              <div
+                key={n}
+                className={`sat-tile${(satelliteStatus?.clients[n] ?? 0) > 0 ? ' sat-tile-live' : ''}`}
+                title={`Tile ${n}${(satelliteStatus?.clients[n] ?? 0) > 0 ? ` — ${satelliteStatus!.clients[n]} connected` : ' — no device yet'}`}
+              >
+                {n}
+                {(satelliteStatus?.clients[n] ?? 0) > 0 && <span className="sat-dot" />}
+              </div>
+            ))}
+          </div>
+          <div className="param-row">
+            <label>Frame rate</label>
+            <select
+              value={satellite.fps}
+              onChange={(e) => setSatellite({ ...satellite, fps: Number(e.target.value) as 10 | 15 | 30 })}
+              aria-label="Satellite frame rate"
+            >
+              <option value={10}>10 fps — lightest on Wi-Fi</option>
+              <option value={15}>15 fps — default</option>
+              <option value={30}>30 fps — smoothest, hungriest</option>
+            </select>
+            <span className="status">Per tile, downscaled to at most 640 px wide. The mix keeps running locally at full rate.</span>
+          </div>
+          <div className="param-row">
+            <label>JPEG quality</label>
+            <input
+              type="range" min={0.3} max={0.95} step={0.05} value={satellite.quality}
+              onChange={(e) => setSatellite({ ...satellite, quality: Number(e.target.value) })}
+              aria-label="Satellite JPEG quality"
+            />
+            <span className="status">{Math.round(satellite.quality * 100)}% — lower is lighter on Wi-Fi, higher is cleaner.</span>
+          </div>
+          {satelliteStatus?.running && (
+            <div>
+              <h3>Per-tile links</h3>
+              <p className="note">Open one link per device, in any browser. Tap a satellite screen to cycle to the next tile.</p>
+              <ul className="sat-links">
+                {Array.from({ length: tileCount(satellite) }, (_, i) => i + 1).map((n) => (
+                  <li key={n}>
+                    <span className="status">
+                      Tile {n}: <code>{satelliteTileUrl(satelliteStatus.lanIp, satelliteStatus.port, n)}</code>
+                      {' · '}{satelliteStatus.clients[n] ?? 0} connected
+                    </span>{' '}
+                    <button
+                      onClick={() => {
+                        const url = satelliteTileUrl(satelliteStatus.lanIp, satelliteStatus.port, n)
+                        if (navigator.clipboard?.writeText) {
+                          void navigator.clipboard.writeText(url).then(() => {
+                            setSatCopied(`Tile ${n} link copied.`)
+                            window.setTimeout(() => setSatCopied(''), 2000)
+                          }).catch(() => setSatCopied('Copy failed — select the link text instead.'))
+                        }
+                      }}
+                    >
+                      Copy
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          <p className="note">
+            Limits, stated honestly: satellites lag the main output by
+            a few hundred ms over Wi-Fi — do not expect frame-perfect
+            sync. Tiles are a fixed grid over the canvas (no manual
+            placement, no camera-calibration photo). LAN-only: a
+            device has to be on the same network, and the server
+            stops when BTVJ quits.
           </p>
         </section>
       </div>

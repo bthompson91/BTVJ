@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { app, BrowserWindow, dialog, ipcMain, screen } from 'electron'
 import { ndiBridgeStatus, startNdiBridge, stopNdiBridge } from './ndiBridge'
+import { satelliteFrame, satelliteStatus, startSatelliteServer, stopSatelliteServer } from './satelliteServer'
 import { parseIsf, type IsfInput } from '../renderer/isf'
 
 export type InstalledShaderMeta = {
@@ -273,6 +274,17 @@ app.whenReady().then(() => {
   ipcMain.handle('btvj:ndi-stop', () => stopNdiBridge())
   ipcMain.handle('btvj:ndi-status', () => ndiBridgeStatus())
 
+  // --- Satellite Screens (v0.8): built-in LAN server + MJPEG tiles ---
+  ipcMain.handle('btvj:satellite-start', (_e, opts: { port: number; tileCount: number }) =>
+    startSatelliteServer(opts?.port ?? 8931, opts?.tileCount ?? 4),
+  )
+  ipcMain.handle('btvj:satellite-stop', () => stopSatelliteServer())
+  ipcMain.handle('btvj:satellite-status', () => satelliteStatus())
+  ipcMain.on('btvj:satellite-frame', (_e, frame: { tile: number; data: ArrayBuffer }) => {
+    if (!frame || typeof frame.tile !== 'number' || !frame.data) return
+    satelliteFrame(frame.tile, Buffer.from(frame.data))
+  })
+
   // --- Installed shaders (Ghost Arcade installs, userData only) ---
   ipcMain.handle('btvj:shaders-list', () => listInstalledShaders())
   ipcMain.handle('btvj:shaders-dir', () => shadersDir())
@@ -399,7 +411,11 @@ app.whenReady().then(() => {
 
 app.on('window-all-closed', () => {
   stopNdiBridge()
+  stopSatelliteServer()
   if (process.platform !== 'darwin') app.quit()
 })
 
-app.on('before-quit', () => stopNdiBridge())
+app.on('before-quit', () => {
+  stopNdiBridge()
+  stopSatelliteServer()
+})

@@ -690,6 +690,63 @@ Gamepad API polling code runs clean with no pad connected. The
 camera pass is skipped entirely when a layer's camera is at
 identity, so unpatched layers cost nothing.
 
+## v0.8 — Satellite Screens
+
+Turn a pile of spare phones, tablets and laptops into one big
+display. Settings → Satellite Screens slices the current custom
+canvas into a fixed grid (1–4 columns × 1–4 rows, tile 1 is
+top-left, numbered row-major) and starts a small built-in HTTP
+server on the LAN (default port 8931, configurable). Each spare
+device opens its tile's page in a browser — no install, no
+account — and shows just its slice, fullscreen.
+
+How to use it at a gig:
+
+1. Set the canvas to the shape of the wall you want
+   (Settings → Canvas), then pick the tile grid in
+   Settings → Satellite Screens — e.g. 2×2 for four phones.
+2. Start the satellite server. The panel shows the machine's
+   LAN address and a join link — copy it, or read the per-tile
+   links underneath.
+3. On each spare device, on the same Wi-Fi network, open its
+   tile link (or open the join page and tap a tile). The page
+   is plain HTML/JS, no framework — it works in iOS Safari
+   and Android Chrome.
+4. Arrange the screens in the same grid as the tiles. Tap any
+   satellite screen to cycle it to the next tile; the tile
+   number and connection state show briefly, then fade away.
+5. The header shows `SAT n` while the server is on, with the
+   live connected-device count; the tile grid in Settings
+   lights up green for tiles that have a device.
+
+How it works: the renderer reads each tile from the canvas-size
+mix texture (the mastered composite — the same picture as the
+output — not the screen-sized preview element, which collapses
+to 2×2 whenever the performance view is hidden), downscales it
+to at most 640 px wide, encodes JPEG at the chosen quality, and
+sends it to the main process over IPC (`btvj:satellite-frame`). Main holds the latest JPEG
+per tile and serves it as an MJPEG multipart stream
+(`GET /tile/N.mjpg`); the join page is `GET /` and a tile's
+page is `GET /satellite?tile=N`. MJPEG was chosen over
+WebSocket because a plain `<img>` tag plays it with zero
+client code and recovers by re-requesting — the satellite page
+just reloads the image on error after ~1 s.
+
+Streaming is throttled so it never stalls the main output:
+frames go out at the chosen rate (10/15/30 fps), an encode
+round is skipped while the previous one is still pending, at
+most 8 tiles are encoded per tick (round-robin over the grid
+when there are more), and the mix keeps running locally at
+full rate — satellites are a downsampled copy.
+
+Limits, stated honestly: satellites lag the main output by a
+few hundred ms over Wi-Fi — do not expect frame-perfect sync.
+Tiles are a fixed grid over the canvas (no manual placement,
+no camera-calibration photo). LAN-only: a device has to be on
+the same network, and the server stops when BTVJ quits. Tile
+settings persist in `btvj.satellite`; the server itself is
+off on launch and must be started per show.
+
 ## v0.6.1 — trademark cleanup
 
 Naming-only release: borrowed feature names renamed to generic

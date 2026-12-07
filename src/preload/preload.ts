@@ -30,6 +30,15 @@ export type OutputState = {
   displayCount: number
 }
 
+export type SatelliteStatus = {
+  running: boolean
+  port: number
+  lanIp: string
+  tileCount: number
+  clients: Record<number, number>
+  totalClients: number
+}
+
 const api = {
   getDisplays: (): Promise<DisplayInfo[]> =>
     ipcRenderer.invoke('btvj:get-displays'),
@@ -103,6 +112,18 @@ const api = {
     ipcRenderer.invoke('btvj:read-text-file', filePath) as Promise<string>,
   checkFile: (filePath: string) =>
     ipcRenderer.invoke('btvj:check-file', filePath) as Promise<boolean>,
+
+  // Satellite Screens (v0.8): built-in LAN server + MJPEG tiles.
+  // Frames go renderer -> main as one-way sends (no reply), so a
+  // slow phone can never stall the mix.
+  satelliteStart: (opts: { port: number; tileCount: number }) =>
+    ipcRenderer.invoke('btvj:satellite-start', opts) as Promise<SatelliteStatus>,
+  satelliteStop: () =>
+    ipcRenderer.invoke('btvj:satellite-stop') as Promise<SatelliteStatus>,
+  satelliteStatus: () =>
+    ipcRenderer.invoke('btvj:satellite-status') as Promise<SatelliteStatus>,
+  sendSatelliteFrame: (tile: number, data: ArrayBuffer) =>
+    ipcRenderer.send('btvj:satellite-frame', { tile, data }),
 
   // Installed shaders (userData/shaders, never the repo)
   shadersList: () =>

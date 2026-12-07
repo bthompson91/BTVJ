@@ -883,6 +883,12 @@ export class VisualRenderer {
    *  is what presentFit / presentMapped actually draw. Set by
    *  runComposite (raw mix) and applyMasterPedals (mastered mix). */
   private mixOutTex: WebGLTexture | null = null
+  /** v0.8 Satellite Screens: small downscale target for tile
+   *  readback (one tile at a time, at send size). */
+  private satTex: WebGLTexture | null = null
+  private satFbo: WebGLFramebuffer | null = null
+  private satW = 0
+  private satH = 0
   private masterTex: (WebGLTexture | null)[] = [null, null]
   private masterFbo: (WebGLFramebuffer | null)[] = [null, null]
   private masterW = 0
@@ -1031,6 +1037,18 @@ export class VisualRenderer {
     this.targetH = h
     this.mixTex = this.makeTexture(w, h)
     this.mixFbo = this.makeFbo(this.mixTex)
+  }
+
+  /** v0.8: the satellite downscale target, at tile send size. */
+  private ensureSat(w: number, h: number) {
+    if (w === this.satW && h === this.satH && this.satFbo) return
+    const gl = this.gl
+    if (this.satTex) gl.deleteTexture(this.satTex)
+    if (this.satFbo) gl.deleteFramebuffer(this.satFbo)
+    this.satW = w
+    this.satH = h
+    this.satTex = this.makeTexture(w, h)
+    this.satFbo = this.makeFbo(this.satTex)
   }
 
   /** Per-layer targets at that layer's own (possibly reduced) size. */
@@ -1585,6 +1603,79 @@ export class VisualRenderer {
     gl.uniform4f(this.blitU.u_view, 0, 0, vw, vh)
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
     gl.viewport(0, 0, sw, sh)
+  }
+
+  /**
+   * v0.8 Satellite Screens: copy a rect of the canvas-size mix
+   * (the mastered composite — same picture as the output) into a
+   * 2D canvas at send size, as RGBA pixels. The tile rect is in
+   * canvas pixels, top-left origin, like a mapping surface's
+   * inputRect.
+   *
+   * Reads the mix TEXTURE, not the screen-sized canvas element:
+   * the element's backing store is the display size and collapses
+   * to 2x2 whenever the performance view is hidden (Settings,
+   * FX Lab), which would send satellites a 2x2 black tile. The
+   * mix texture stays canvas-size whatever view is showing.
+   *
+   * The tile is blitted down to send size on the GPU first (one
+   * draw into the small satellite FBO), so the readPixels is
+   * small — a full-res tile read would be megabytes per tile per
+   * round. Returns false when there is no mix yet (first frame).
+   * The caller encodes the 2D canvas to JPEG; the GL state left
+   * behind is a bound-null FBO, and every other draw sets its
+   * own framebuffer + viewport first.
+   */
+  readMixTile(
+    src: { x: number; y: number; w: number; h: number },
+    dest: CanvasRenderingContext2D,
+    dw: number,
+    dh: number,
+  ): boolean {
+    const gl = this.gl
+    const mix = this.mixOutTex ?? this.mixTex
+    if (!mix || dw < 1 || dh < 1) return false
+    const { w: cw, h: ch } = this.sizeCanvas()
+    const tx = Math.max(0, Math.min(cw - 1, Math.floor(src.x)))
+    const ty = Math.max(0, Math.min(ch - 1, Math.floor(src.y)))
+    const tw = Math.max(1, Math.min(cw - tx, Math.floor(src.w)))
+    const th = Math.max(1, Math.min(ch - ty, Math.floor(src.h)))
+    this.ensureSat(dw, dh)
+    // The blit shader samples uv = (frag - view.xy) / view.zw
+    // over a zero-offset viewport, so view maps the FBO's pixels
+    // onto the tile's UV sub-rect of the full mix texture. GL
+    // origin is bottom-left; the tile rect is top-origin, hence
+    // the (ch - ty - th) term on Y.
+    const sx = dw / tw
+    const sy = dh / th
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.satFbo)
+    gl.viewport(0, 0, dw, dh)
+    gl.useProgram(this.blitProg)
+    if (!this.blitU.u_tex) {
+      this.blitU.u_tex = gl.getUniformLocation(this.blitProg, 'u_tex')
+      this.blitU.u_view = gl.getUniformLocation(this.blitProg, 'u_view')
+    }
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, mix)
+    gl.uniform1i(this.blitU.u_tex, 0)
+    gl.uniform4f(this.blitU.u_view, -tx * sx, -(ch - ty - th) * sy, cw * sx, ch * sy)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    const px = new Uint8Array(dw * dh * 4)
+    try {
+      gl.readPixels(0, 0, dw, dh, gl.RGBA, gl.UNSIGNED_BYTE, px)
+    } catch {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+      return false
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    // readPixels is bottom-up; ImageData is top-down — flip rows.
+    const img = dest.createImageData(dw, dh)
+    const rowBytes = dw * 4
+    for (let y = 0; y < dh; y++) {
+      img.data.set(px.subarray((dh - 1 - y) * rowBytes, (dh - y) * rowBytes), y * rowBytes)
+    }
+    dest.putImageData(img, 0, 0)
+    return true
   }
 
   /**
