@@ -690,6 +690,10 @@ Gamepad API polling code runs clean with no pad connected. The
 camera pass is skipped entirely when a layer's camera is at
 identity, so unpatched layers cost nothing.
 
+## v0.8.4
+
+- MIX button in the pedal header: font shrunk to 8px so the word fits the button instead of clipping.
+
 ## v0.8.3
 
 - Global MIDI Learn: one LEARN button in the header — click LEARN, click any control (pedal knob, mixer knob, crossfader, layer level, macro dial, ISF input, scene Fire / Prev / Next, overlay toggle, transition fire, map corner / warp handle), then wiggle a MIDI knob or hit a pad to bind it. One bind per Learn press, then Learn exits. The per-control Learn buttons are gone; CC ✕ / Note ✕ chips stay so bindings can be seen and cleared. Layer level is newly learnable (`layer:N:opacity`). Old mappings still load and work.

@@ -995,6 +995,16 @@ input[type='checkbox'] { accent-color: var(--amber); width: 18px; height: 18px; 
 /* MIX flip button in the pedal header + the ⋯ overflow menu that
  * now holds reorder (the ↑↓ arrows gave their spot to MIX). */
 .pedal-mini-btns { position: relative; }
+/* v0.8.4: "MIX" is three letters in an 18px button — shrink the font
+ * until it fits instead of clipping. */
+.pedal-mix-btn {
+  width: auto;
+  min-width: 18px;
+  padding: 0 2px;
+  font-size: 8px;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
 .pedal-mix-btn.active {
   background: var(--amber);
   color: #111;
