@@ -237,6 +237,61 @@ function buildComposite(
   }
 }
 
+/**
+ * v0.8.3: global MIDI Learn. One LEARN button lives in the header;
+ * clicking it arms learn mode, clicking any learnable control arms
+ * that control as the learn target, and the next CC / note binds to
+ * it — then learn mode exits. The old per-control Learn buttons are
+ * gone; these handlers + classes are the single mechanism now.
+ *
+ * The handlers go on a control's wrapper. In learn mode a pointer
+ * down on the control arms it instead of adjusting it (the slider
+ * never jumps, the button never fires); the click is swallowed too,
+ * since pointerdown preventDefault alone doesn't stop a button's
+ * click. Buttons that are NOT the control (unbind ✕, delete, move)
+ * are exempt so they keep working in learn mode.
+ */
+function learnArmProps(
+  midi: ReturnType<typeof useMidi>,
+  learnMode: boolean,
+  target: string,
+): Record<string, unknown> {
+  if (!learnMode) return {}
+  const arm = (e: { target: EventTarget | null; preventDefault: () => void; stopPropagation: () => void }) => {
+    const t = e.target as HTMLElement | null
+    if (t?.closest('button:not([data-learn-control])')) return
+    e.preventDefault()
+    e.stopPropagation()
+    midi.setLearnTarget(midi.learnTarget === target ? null : target)
+  }
+  return {
+    onPointerDownCapture: arm,
+    onClickCapture: (e: React.MouseEvent) => {
+      const t = e.target as HTMLElement | null
+      if (t?.closest('button:not([data-learn-control])')) return
+      // Backstop for buttons: pointerdown doesn't stop their click.
+      // Arming already happened on pointerdown — this only blocks
+      // the control's normal action.
+      e.preventDefault()
+      e.stopPropagation()
+    },
+  }
+}
+
+/** Outline classes for a learnable control: dashed while learn mode
+ *  is on, solid + glow once this control is armed. */
+function learnCls(learnMode: boolean, learnTarget: string | null, target: string) {
+  return `${learnMode ? ' learnable' : ''}${learnTarget === target ? ' learn-armed' : ''}`
+}
+
+/** The CC / note bound to a target, if any — for the ✕ unbind chip. */
+function boundCc(midi: ReturnType<typeof useMidi>, target: string): string | undefined {
+  return Object.entries(midi.mappings).find(([, key]) => key === target)?.[0]
+}
+function boundNote(midi: ReturnType<typeof useMidi>, target: string): string | undefined {
+  return Object.entries(midi.noteMappings).find(([, key]) => key === target)?.[0]
+}
+
 export default function App() {
   if (isOutput) return <OutputView />
   return <ControlView />
@@ -605,7 +660,7 @@ function ControlView() {
       return raw
         .filter((p): p is PedalInstance => !!p && typeof p === 'object' && typeof (p as PedalInstance).type === 'string')
         .slice(0, 8)
-        .map((p) => ({ id: typeof p.id === 'string' ? p.id : newPedal(p.type).id, type: p.type, enabled: p.enabled !== false, params: validPedalParams(p.type as PedalType, p.params) }))
+        .map((p) => ({ id: typeof p.id === 'string' ? p.id : newPedal(p.type).id, type: p.type, enabled: p.enabled !== false, wet: typeof p.wet === 'number' ? Math.min(1, Math.max(0, p.wet)) : 1, showMix: (p as PedalInstance).showMix === true, params: validPedalParams(p.type as PedalType, p.params) }))
     } catch {
       return []
     }
@@ -1018,6 +1073,12 @@ function ControlView() {
         }
         return
       }
+      // v0.8.3: layer level — "layer:0:opacity" … "layer:3:opacity".
+      if (target.startsWith('layer:')) {
+        const i = Number(target.split(':')[1])
+        if (Number.isFinite(i) && i >= 0 && i <= 3) updateDeck(i, { opacity: normalised })
+        return
+      }
       // v0.5 mapping knobs: pull the selected corner live (warp),
       // or set the selected surface's beat-warp / wobble amounts.
       if (target === 'map:warp') {
@@ -1061,17 +1122,37 @@ function ControlView() {
       if (target.startsWith('pedal:')) {
         const [, id, key] = target.split(':')
         if (!id || !key) return
+        // v0.8.3: the Mix knob — "pedal:<id>:mix" drives wet/dry.
+        const applyPedalTarget = (
+          pedal: PedalInstance,
+          apply: (patch: Partial<PedalInstance>) => void,
+        ) => {
+          if (key === 'mix') {
+            apply({ wet: normalised })
+            return
+          }
+          const def = PEDAL_DEFS.find((d) => d.type === pedal.type)
+          const knob = def?.knobs.find((k) => k.key === key)
+          if (!knob) return
+          apply({ params: { ...pedal.params, [key]: knob.min + normalised * (knob.max - knob.min) } })
+        }
         // Pedal ids are unique across decks — find which deck owns it.
         const deckIndex = decksRef.current.findIndex((d) =>
           d.pedals.some((p) => p.id === id),
         )
-        if (deckIndex < 0) return
-        const pedal = decksRef.current[deckIndex].pedals.find((p) => p.id === id)
-        if (!pedal) return
-        const def = PEDAL_DEFS.find((d) => d.type === pedal.type)
-        const knob = def?.knobs.find((k) => k.key === key)
-        if (!knob) return
-        setDeckPedalParam(deckIndex, id, key, knob.min + normalised * (knob.max - knob.min))
+        if (deckIndex >= 0) {
+          const pedal = decksRef.current[deckIndex].pedals.find((p) => p.id === id)
+          if (!pedal) return
+          applyPedalTarget(pedal, (patch) => updateDeckPedal(deckIndex, id, patch))
+          return
+        }
+        // v0.8.3: the FX Lab master chain isn't in decks — its pedals
+        // live in masterPedalsRef; the same targets apply there.
+        const master = masterPedalsRef.current.find((p) => p.id === id)
+        if (!master) return
+        applyPedalTarget(master, (patch) =>
+          setMasterPedals(masterPedalsRef.current.map((p) => (p.id === id ? { ...p, ...patch } : p))),
+        )
         return
       }
       if (target.startsWith('isf:')) {
@@ -1085,7 +1166,7 @@ function ControlView() {
         setIsfValue(sid, name, min + normalised * (max - min))
       }
     },
-    [fireMidiTarget, setIsfValue, updateDeckPedal, setDeckPedalParam, updateMapping, selectedCorner, updateAnimation],
+    [fireMidiTarget, setIsfValue, updateDeck, updateDeckPedal, setDeckPedalParam, setMasterPedals, updateMapping, selectedCorner, updateAnimation],
   )
 
   // Note-on fires the same scene/overlay targets at full value.
@@ -1096,6 +1177,63 @@ function ControlView() {
     [fireMidiTarget],
   )
   const midi = useMidi(onMidiCc, onMidiNote)
+
+  // v0.8.3: global MIDI Learn — one LEARN button in the header.
+  // learnMode = waiting for the user to click a control; a set
+  // learnTarget = a control is armed, waiting for a MIDI knob/pad.
+  const [learnMode, setLearnMode] = useState(false)
+  const prevLearnTargetRef = useRef<string | null>(null)
+  useEffect(() => {
+    const prev = prevLearnTargetRef.current
+    prevLearnTargetRef.current = midi.learnTarget
+    // A bind completes when the target clears (midi.ts clears it on
+    // the CC / note that binds) — one bind per Learn press, then out.
+    if (learnMode && prev !== null && midi.learnTarget === null) setLearnMode(false)
+  }, [midi.learnTarget, learnMode])
+  const toggleLearnMode = () => {
+    if (learnMode) {
+      setLearnMode(false)
+      midi.setLearnTarget(null)
+    } else {
+      setLearnMode(true)
+    }
+  }
+  /** Human label for the armed target, for the header hint line. */
+  const learnTargetLabel = (target: string): string => {
+    const r = resolveTarget(target, decks, installed)
+    if (r) return r.label
+    if (target.startsWith('pedal:')) {
+      const [, id, key] = target.split(':')
+      if (key === 'mix') {
+        for (const d of decks) {
+          const p = d.pedals.find((x) => x.id === id)
+          if (p) {
+            const def = PEDAL_DEFS.find((x) => x.type === p.type)
+            return `${def?.label ?? p.type} Mix`
+          }
+        }
+        return 'Pedal Mix'
+      }
+    }
+    if (target.startsWith('macro:')) {
+      const i = Number(target.slice('macro:'.length))
+      const name = animation.macros[i]?.name
+      return name ? `Macro ${i + 1} (${name})` : `Macro ${i + 1}`
+    }
+    if (target === 'overlay:toggle') return 'Text overlay toggle'
+    if (target === 'scene:next') return 'Next scene'
+    if (target === 'scene:prev') return 'Previous scene'
+    if (target.startsWith('scene:')) {
+      const s = scenes.find((x) => x.id === target.slice('scene:'.length))
+      return s ? `Scene "${s.name}"` : 'Scene'
+    }
+    if (target === 'map:warp') return 'Map warp (selected corner)'
+    if (target.startsWith('map:select:')) {
+      return `Map corner ${['top-left', 'top-right', 'bottom-right', 'bottom-left'][Number(target.slice('map:select:'.length))] ?? ''}`
+    }
+    if (target.startsWith('transition:')) return `Layer ${target.slice('transition:'.length).toUpperCase()} transition`
+    return target
+  }
 
   const [displays, setDisplays] = useState<DisplayInfo[]>([])
   const [outputDisplayId, setOutputDisplayId] = useState<number | ''>('')
@@ -1450,7 +1588,7 @@ function ControlView() {
         } else if (target.startsWith('pedal:')) {
           const [, id, key] = target.split(':')
           const pedal = decksRef.current.flatMap((d) => d.pedals).find((p) => p.id === id)
-          value = pedal?.params[key] ?? 0
+          value = key === 'mix' ? (pedal?.wet ?? 1) : (pedal?.params[key] ?? 0)
         } else if (target.startsWith('isf:')) {
           const [, sid, name] = target.split(':')
           const v = isfValuesRef.current[sid]?.[name]
@@ -2295,7 +2433,7 @@ function ControlView() {
     <div className="app">
       <header className="deck-header">
         <div className="tape-slot" aria-hidden><span className="tape-label">BTVJ • VHS</span></div>
-        <h1>BTVJ <span className="version">v0.8.2</span></h1>
+        <h1>BTVJ <span className="version">v0.8.3</span></h1>
         <span className="hint">
           {hasBridge ? 'Electron' : 'Browser preview — output window, MIDI + mic still work, NDI needs the app'}
         </span>
@@ -2315,6 +2453,20 @@ function ControlView() {
         >
           ♩ TAP {tempo.bpm ? `${tempo.bpm} BPM` : '–––'}
         </button>
+        <button
+          className={`settings-button learn-header ${learnMode ? 'active' : ''}`}
+          onClick={toggleLearnMode}
+          title="MIDI Learn: click LEARN, then click a control, then wiggle a MIDI knob or hit a pad. One bind, then Learn exits."
+        >
+          🎹 {learnMode ? (midi.learnTarget ? 'Learning…' : 'Learn…') : 'Learn'}
+        </button>
+        {learnMode && (
+          <span className="learn-hint" title="One bind per Learn press — wiggle a knob or hit a pad to bind it, then Learn exits. Click LEARN again to cancel.">
+            {midi.learnTarget
+              ? `Learning ${learnTargetLabel(midi.learnTarget)} — wiggle a knob`
+              : 'Click a control, then wiggle a MIDI knob'}
+          </span>
+        )}
         {satelliteStatus?.running && (
           <span
             className="deck-status"
@@ -2475,6 +2627,9 @@ function ControlView() {
                     ),
                   }))
                 }}
+                learnMode={learnMode}
+                learnTarget={midi.learnTarget}
+                onArmWarp={() => midi.setLearnTarget(midi.learnTarget === 'map:warp' ? null : 'map:warp')}
               />
             )}
           </div>
@@ -2489,7 +2644,11 @@ function ControlView() {
                 <canvas ref={deckCanvasRefs[i]} className="deck-thumb-canvas" />
               </div>
             ))}
-            <div className="crossfader">
+            <div
+              className={`crossfader${learnCls(learnMode, midi.learnTarget, 'crossfade')}`}
+              {...learnArmProps(midi, learnMode, 'crossfade')}
+              title={learnMode ? 'Click to arm the crossfader for MIDI Learn' : undefined}
+            >
               <label>Crossfader</label>
               <input
                 type="range" min={0} max={1} step={0.01} value={crossfade}
@@ -2497,13 +2656,15 @@ function ControlView() {
                 aria-label="Crossfader: 0 is deck A only, 1 is deck B only"
               />
               <span className="value">{crossfade.toFixed(2)}</span>
-              <button
-                className={midi.learnTarget === 'crossfade' ? 'learn active' : 'learn'}
-                onClick={() => midi.setLearnTarget(midi.learnTarget === 'crossfade' ? null : 'crossfade')}
-                title="MIDI Learn: click, then move a knob/fader"
-              >
-                {midi.learnTarget === 'crossfade' ? 'Move a knob…' : 'Learn'}
-              </button>
+              {boundCc(midi, 'crossfade') !== undefined && (
+                <button
+                  className="unbind"
+                  title={`CC ${boundCc(midi, 'crossfade')} bound — click to clear`}
+                  onClick={() => midi.clearMapping(Number(boundCc(midi, 'crossfade')))}
+                >
+                  CC {boundCc(midi, 'crossfade')} ✕
+                </button>
+              )}
               <span className="status">
                 {crossfade < 0.05 ? 'A only' : crossfade > 0.95 ? 'B only' : 'Mixed'}
               </span>
@@ -2561,29 +2722,37 @@ function ControlView() {
                 <span className="status">Corner:</span>
                 {(['TL', 'TR', 'BR', 'BL'] as const).map((label, i) => {
                   const target = `map:select:${i}`
-                  const learning = midi.learnTarget === target
                   return (
                     <button
                       key={i}
-                      className={selectedCorner === i ? 'map-corner-sel' : ''}
+                      data-learn-control
+                      className={`${selectedCorner === i ? 'map-corner-sel' : ''}${learnCls(learnMode, midi.learnTarget, target)}`}
+                      {...learnArmProps(midi, learnMode, target)}
                       onClick={() => setSelectedCorner(i)}
-                      title={`${label} corner — drag its handle on the preview, or nudge with arrow keys`}
+                      title={`${label} corner — drag its handle on the preview, or nudge with arrow keys. In Learn mode, click to arm it, then hit a pad.`}
                     >
                       {label}
                     </button>
                   )
                 })}
-                <button
-                  className={midi.learnTarget === `map:select:${selectedCorner}` ? 'learn active' : 'learn'}
-                  onClick={() =>
-                    midi.setLearnTarget(
-                      midi.learnTarget === `map:select:${selectedCorner}` ? null : `map:select:${selectedCorner}`,
-                    )
-                  }
-                  title="MIDI Learn: click, then hit a pad — that pad will select the currently selected corner"
-                >
-                  Learn corner
-                </button>
+                {boundNote(midi, `map:select:${selectedCorner}`) !== undefined && (
+                  <button
+                    className="unbind"
+                    title={`Note ${boundNote(midi, `map:select:${selectedCorner}`)} bound — click to clear`}
+                    onClick={() => midi.clearNoteMapping(Number(boundNote(midi, `map:select:${selectedCorner}`)))}
+                  >
+                    Note {boundNote(midi, `map:select:${selectedCorner}`)} ✕
+                  </button>
+                )}
+                {boundCc(midi, `map:select:${selectedCorner}`) !== undefined && (
+                  <button
+                    className="unbind"
+                    title={`CC ${boundCc(midi, `map:select:${selectedCorner}`)} bound — click to clear`}
+                    onClick={() => midi.clearMapping(Number(boundCc(midi, `map:select:${selectedCorner}`)))}
+                  >
+                    CC {boundCc(midi, `map:select:${selectedCorner}`)} ✕
+                  </button>
+                )}
                 <select
                   value=""
                   onChange={(e) => {
@@ -2626,13 +2795,20 @@ function ControlView() {
                   aria-label="Beat-warp amount"
                 />
                 <span className="value">{selectedSurface.beatWarp.toFixed(2)}</span>
-                <button
-                  className={midi.learnTarget === 'map:warp' ? 'learn active' : 'learn'}
-                  onClick={() => midi.setLearnTarget(midi.learnTarget === 'map:warp' ? null : 'map:warp')}
-                  title="MIDI Learn: move a knob to pull the selected corner live"
-                >
-                  {midi.learnTarget === 'map:warp' ? 'Move a knob…' : 'Learn warp'}
-                </button>
+                {boundCc(midi, 'map:warp') !== undefined && (
+                  <button
+                    className="unbind"
+                    title={`CC ${boundCc(midi, 'map:warp')} bound to warp — click to clear`}
+                    onClick={() => midi.clearMapping(Number(boundCc(midi, 'map:warp')))}
+                  >
+                    Warp CC {boundCc(midi, 'map:warp')} ✕
+                  </button>
+                )}
+                {learnMode && (
+                  <span className="status" title="Click a corner handle on the preview to arm warp, then wiggle a knob to pull that corner live.">
+                    Warp: click a corner handle
+                  </span>
+                )}
                 <label className="toggle">
                   <input
                     type="checkbox"
@@ -2712,6 +2888,7 @@ function ControlView() {
                 shaderError={activeShaders[i].error}
                 isfValues={isfValues}
                 midi={midi}
+                learnMode={learnMode}
                 camStatus={video.camStatus[i]}
                 camError={video.camError[i]}
                 clipError={video.clipError[i]}
@@ -2776,6 +2953,8 @@ function ControlView() {
                   persistDecks(next)
                 }}
                 onTogglePedal={(id, enabled) => updateDeckPedal(i, id, { enabled })}
+                onWetPedal={(id, wet) => updateDeckPedal(i, id, { wet })}
+                onToggleMixPedal={(id) => updateDeckPedal(i, id, (pd) => ({ ...pd, showMix: !pd.showMix }))}
                 onPedalParam={(id, key, value) => setDeckPedalParam(i, id, key, value)}
                 onMovePedal={(id, dir) => {
                   pushUndo()
@@ -2820,8 +2999,40 @@ function ControlView() {
               }}
             />
             <button onClick={saveScene}>＋ Save current look</button>
-            <button onClick={firePrevScene} disabled={scenes.length === 0}>◀ Prev</button>
-            <button onClick={fireNextScene} disabled={scenes.length === 0}>Next ▶</button>
+            <button
+              data-learn-control
+              className={learnCls(learnMode, midi.learnTarget, 'scene:prev').trim() || undefined}
+              {...learnArmProps(midi, learnMode, 'scene:prev')}
+              onClick={firePrevScene} disabled={scenes.length === 0}
+              title={learnMode ? 'Click to arm Prev for MIDI Learn, then hit a pad' : undefined}
+            >◀ Prev</button>
+            <button
+              data-learn-control
+              className={learnCls(learnMode, midi.learnTarget, 'scene:next').trim() || undefined}
+              {...learnArmProps(midi, learnMode, 'scene:next')}
+              onClick={fireNextScene} disabled={scenes.length === 0}
+              title={learnMode ? 'Click to arm Next for MIDI Learn, then hit a pad' : undefined}
+            >Next ▶</button>
+            {boundNote(midi, 'scene:prev') !== undefined && (
+              <button className="unbind" title={`Note ${boundNote(midi, 'scene:prev')} bound to Prev — click to clear`} onClick={() => midi.clearNoteMapping(Number(boundNote(midi, 'scene:prev')))}>
+                Prev Note {boundNote(midi, 'scene:prev')} ✕
+              </button>
+            )}
+            {boundCc(midi, 'scene:prev') !== undefined && (
+              <button className="unbind" title={`CC ${boundCc(midi, 'scene:prev')} bound to Prev — click to clear`} onClick={() => midi.clearMapping(Number(boundCc(midi, 'scene:prev')))}>
+                Prev CC {boundCc(midi, 'scene:prev')} ✕
+              </button>
+            )}
+            {boundNote(midi, 'scene:next') !== undefined && (
+              <button className="unbind" title={`Note ${boundNote(midi, 'scene:next')} bound to Next — click to clear`} onClick={() => midi.clearNoteMapping(Number(boundNote(midi, 'scene:next')))}>
+                Next Note {boundNote(midi, 'scene:next')} ✕
+              </button>
+            )}
+            {boundCc(midi, 'scene:next') !== undefined && (
+              <button className="unbind" title={`CC ${boundCc(midi, 'scene:next')} bound to Next — click to clear`} onClick={() => midi.clearMapping(Number(boundCc(midi, 'scene:next')))}>
+                Next CC {boundCc(midi, 'scene:next')} ✕
+              </button>
+            )}
             <span className="status">
               {scenes.length === 0
                 ? 'No scenes yet — set a look, then save it.'
@@ -2865,11 +3076,12 @@ function ControlView() {
                 const ccBound = Object.entries(midi.mappings).find(
                   ([, key]) => key === target,
                 )?.[0]
-                const learning = midi.learnTarget === target
                 return (
                   <div
                     key={scene.id}
-                    className={`scene-row ${scene.id === activeSceneId ? 'scene-active' : ''}`}
+                    className={`scene-row ${scene.id === activeSceneId ? 'scene-active' : ''}${learnCls(learnMode, midi.learnTarget, target)}`}
+                    {...learnArmProps(midi, learnMode, target)}
+                    title={learnMode ? 'Click to arm this scene for MIDI Learn, then hit a pad or wiggle a knob' : undefined}
                   >
                     <span className="scene-index">{idx + 1}</span>
                     <strong className="scene-name">{scene.name}</strong>
@@ -2882,14 +3094,7 @@ function ControlView() {
                       ))}
                       {' '}· fader {scene.crossfade.toFixed(2)}
                     </span>
-                    <button onClick={() => fireScene(scene)}>Fire</button>
-                    <button
-                      className={learning ? 'learn active' : 'learn'}
-                      onClick={() => midi.setLearnTarget(learning ? null : target)}
-                      title="MIDI Learn: click, then hit a pad/note (or move a knob)"
-                    >
-                      {learning ? 'Hit a pad…' : 'Learn'}
-                    </button>
+                    <button data-learn-control onClick={() => fireScene(scene)}>Fire</button>
                     {noteBound !== undefined && (
                       <button
                         className="unbind"
@@ -2924,19 +3129,7 @@ function ControlView() {
             </div>
           )}
           <div className="row">
-            <button
-              className={midi.learnTarget === 'scene:prev' ? 'learn active' : 'learn'}
-              onClick={() => midi.setLearnTarget(midi.learnTarget === 'scene:prev' ? null : 'scene:prev')}
-            >
-              {midi.learnTarget === 'scene:prev' ? 'Hit a pad…' : 'Learn Prev'}
-            </button>
-            <button
-              className={midi.learnTarget === 'scene:next' ? 'learn active' : 'learn'}
-              onClick={() => midi.setLearnTarget(midi.learnTarget === 'scene:next' ? null : 'scene:next')}
-            >
-              {midi.learnTarget === 'scene:next' ? 'Hit a pad…' : 'Learn Next'}
-            </button>
-            <span className="status">Prev / Next also learnable from a pad or knob.</span>
+            <span className="status">Prev / Next are MIDI-learnable: click LEARN up top, then Prev or Next, then hit a pad or wiggle a knob.</span>
           </div>
         </section>
 
@@ -2985,7 +3178,11 @@ function ControlView() {
               <option value="bottom-right">Bottom right</option>
               <option value="centre">Centre</option>
             </select>
-            <label className="toggle">
+            <label
+              className={`toggle${learnCls(learnMode, midi.learnTarget, 'overlay:toggle')}`}
+              {...learnArmProps(midi, learnMode, 'overlay:toggle')}
+              title={learnMode ? 'Click to arm the overlay toggle for MIDI Learn, then hit a pad' : undefined}
+            >
               <input
                 type="checkbox"
                 checked={overlay.visible}
@@ -2993,15 +3190,16 @@ function ControlView() {
               />{' '}
               Show
             </label>
-            <button
-              className={midi.learnTarget === 'overlay:toggle' ? 'learn active' : 'learn'}
-              onClick={() =>
-                midi.setLearnTarget(midi.learnTarget === 'overlay:toggle' ? null : 'overlay:toggle')
-              }
-              title="MIDI Learn: click, then hit a pad/note (or move a knob)"
-            >
-              {midi.learnTarget === 'overlay:toggle' ? 'Hit a pad…' : 'Learn toggle'}
-            </button>
+            {boundNote(midi, 'overlay:toggle') !== undefined && (
+              <button className="unbind" title={`Note ${boundNote(midi, 'overlay:toggle')} bound — click to clear`} onClick={() => midi.clearNoteMapping(Number(boundNote(midi, 'overlay:toggle')))}>
+                Note {boundNote(midi, 'overlay:toggle')} ✕
+              </button>
+            )}
+            {boundCc(midi, 'overlay:toggle') !== undefined && (
+              <button className="unbind" title={`CC ${boundCc(midi, 'overlay:toggle')} bound — click to clear`} onClick={() => midi.clearMapping(Number(boundCc(midi, 'overlay:toggle')))}>
+                CC {boundCc(midi, 'overlay:toggle')} ✕
+              </button>
+            )}
           </div>
           <div className="param-row">
             <label>Size</label>
@@ -3021,9 +3219,13 @@ function ControlView() {
             const boundCc = Object.entries(midi.mappings).find(
               ([, key]) => key === def.key,
             )?.[0]
-            const learning = midi.learnTarget === def.key
             return (
-              <div className="param-row" key={def.key}>
+              <div
+                className={`param-row${learnCls(learnMode, midi.learnTarget, def.key)}`}
+                key={def.key}
+                {...learnArmProps(midi, learnMode, def.key)}
+                title={learnMode ? `Click to arm ${def.label} for MIDI Learn` : undefined}
+              >
                 <label>{def.label}</label>
                 <input
                   type="range"
@@ -3036,13 +3238,6 @@ function ControlView() {
                   }
                 />
                 <span className="value">{params[def.key].toFixed(2)}</span>
-                <button
-                  className={learning ? 'learn active' : 'learn'}
-                  onClick={() => midi.setLearnTarget(learning ? null : def.key)}
-                  title="MIDI Learn: click, then move a knob/fader"
-                >
-                  {learning ? 'Move a knob…' : 'Learn'}
-                </button>
                 {boundCc !== undefined && (
                   <button
                     className="unbind"
@@ -3567,8 +3762,10 @@ function ControlView() {
             </select>
             <span className="status">
               {midi.learnTarget
-                ? `Learning: move a knob for ${midi.learnTarget}…`
-                : 'Click Learn on a parameter, then move a knob/fader.'}
+                ? `Learning ${learnTargetLabel(midi.learnTarget)} — wiggle a MIDI knob or hit a pad…`
+                : learnMode
+                  ? 'Learn mode is on — click a control, then wiggle a MIDI knob or hit a pad.'
+                  : 'Click LEARN up top, then click a control, then wiggle a MIDI knob or hit a pad. One bind per Learn press.'}
             </span>
           </div>
           <p className="note">
@@ -3596,8 +3793,8 @@ function ControlView() {
             </button>
           </div>
           <p className="note">
-            Individual bindings are cleared from the Learn buttons on the
-            performance screen (CC ✕ / Note ✕ next to each parameter).
+            Individual bindings are cleared from the CC ✕ / Note ✕ chips
+            next to each parameter on the performance screen.
           </p>
         </section>
 
@@ -4456,26 +4653,34 @@ function ControlView() {
                   }))
                 }
               />
-              <input
-                type="range" min={0} max={1} step={0.01} value={macro.value}
-                aria-label={`${macro.name} value`}
-                onChange={(e) =>
-                  updateAnimation((a) => ({
-                    ...a,
-                    macros: a.macros.map((m, j) =>
-                      j === mi ? { ...m, value: Number(e.target.value) } : m,
-                    ),
-                  }))
-                }
-              />
-              <span className="value">{macro.value.toFixed(2)}</span>
-              <button
-                className={midi.learnTarget === `macro:${mi}` ? 'learn active' : 'learn'}
-                onClick={() => midi.setLearnTarget(midi.learnTarget === `macro:${mi}` ? null : `macro:${mi}`)}
-                title="MIDI Learn: click, then move a knob/fader"
+              <span
+                className={`macro-dial${learnCls(learnMode, midi.learnTarget, `macro:${mi}`)}`}
+                {...learnArmProps(midi, learnMode, `macro:${mi}`)}
+                title={learnMode ? `Click to arm ${macro.name} for MIDI Learn` : undefined}
               >
-                {midi.learnTarget === `macro:${mi}` ? 'Move a knob…' : 'Learn'}
-              </button>
+                <input
+                  type="range" min={0} max={1} step={0.01} value={macro.value}
+                  aria-label={`${macro.name} value`}
+                  onChange={(e) =>
+                    updateAnimation((a) => ({
+                      ...a,
+                      macros: a.macros.map((m, j) =>
+                        j === mi ? { ...m, value: Number(e.target.value) } : m,
+                      ),
+                    }))
+                  }
+                />
+                <span className="value">{macro.value.toFixed(2)}</span>
+              </span>
+              {boundCc(midi, `macro:${mi}`) !== undefined && (
+                <button
+                  className="unbind"
+                  title={`CC ${boundCc(midi, `macro:${mi}`)} bound — click to clear`}
+                  onClick={() => midi.clearMapping(Number(boundCc(midi, `macro:${mi}`)))}
+                >
+                  CC {boundCc(midi, `macro:${mi}`)} ✕
+                </button>
+              )}
               {macro.links.map((l, li) => (
                 <span className="cue-chip" key={`${l.target}-${li}`}>
                   {resolveTarget(l.target, decks, installed)?.label ?? l.target}
@@ -4935,8 +5140,15 @@ function ControlView() {
               isFirst={idx === 0}
               isLast={idx === masterPedals.length - 1}
               midi={midi}
+              learnMode={learnMode}
               onToggle={(enabled) =>
                 setMasterPedals(masterPedals.map((p) => (p.id === pedal.id ? { ...p, enabled } : p)))
+              }
+              onWet={(wet) =>
+                setMasterPedals(masterPedals.map((p) => (p.id === pedal.id ? { ...p, wet } : p)))
+              }
+              onToggleMix={() =>
+                setMasterPedals(masterPedals.map((p) => (p.id === pedal.id ? { ...p, showMix: !p.showMix } : p)))
               }
               onParam={(key, value) =>
                 setMasterPedals(
@@ -5218,6 +5430,9 @@ function MapWireframe({
   onMoveCorner,
   polyAddMode,
   onAddPolyPoint,
+  learnMode,
+  learnTarget,
+  onArmWarp,
 }: {
   mapping: MappingState
   selectedCorner: number
@@ -5225,6 +5440,9 @@ function MapWireframe({
   onMoveCorner: (i: number, c: MapCorner) => void
   polyAddMode: boolean
   onAddPolyPoint: (c: MapCorner) => void
+  learnMode: boolean
+  learnTarget: string | null
+  onArmWarp: () => void
 }) {
   const svgRef = useRef<SVGSVGElement>(null)
   const dragRef = useRef<number | null>(null)
@@ -5291,15 +5509,23 @@ function MapWireframe({
                     cx={c.x * 160}
                     cy={c.y * 90}
                     r={3.2}
-                    className={`map-handle ${i === selectedCorner ? 'map-handle-sel' : ''}`}
+                    className={`map-handle ${i === selectedCorner ? 'map-handle-sel' : ''}${learnMode && i === selectedCorner ? ' learnable' : ''}${learnTarget === 'map:warp' && i === selectedCorner ? ' learn-armed' : ''}`}
                     onPointerDown={(e) => {
                       e.stopPropagation()
+                      // v0.8.3: in Learn mode a corner handle is the warp
+                      // control — clicking it selects that corner and
+                      // arms map:warp instead of starting a drag.
+                      if (learnMode) {
+                        onSelectCorner(i)
+                        onArmWarp()
+                        return
+                      }
                       dragRef.current = i
                       onSelectCorner(i)
                       ;(e.target as Element).setPointerCapture(e.pointerId)
                     }}
                   >
-                    <title>{`Corner ${['top-left', 'top-right', 'bottom-right', 'bottom-left'][i]} — drag to pin, arrow keys nudge`}</title>
+                    <title>{`Corner ${['top-left', 'top-right', 'bottom-right', 'bottom-left'][i]} — drag to pin, arrow keys nudge${learnMode ? '. Learn mode: click to arm warp, then wiggle a knob' : ''}`}</title>
                   </circle>
                 ))}
               {isSel && s.mask.shape === 'polygon' && (
@@ -5352,44 +5578,38 @@ function Meter({ label, value }: { label: string; value: number }) {
   )
 }
 
-/** One ISF input row: slider / checkbox / colour / point / event button,
- *  with MIDI Learn for float inputs, same as the built-in parameters. */
+/** One ISF input row: slider / checkbox / colour / point / event button.
+ *  Float/long inputs are MIDI-learnable like the built-in parameters
+ *  (v0.8.3: click the row in Learn mode to arm it). */
 function IsfInputRow({
   shaderId,
   input,
   value,
   onChange,
   midi,
+  learnMode,
 }: {
   shaderId: string
   input: IsfInput
   value: IsfValue
   onChange: (v: IsfValue) => void
   midi: ReturnType<typeof useMidi>
+  learnMode: boolean
 }) {
   const target = `isf:${shaderId}:${input.name}`
   const boundCc = Object.entries(midi.mappings).find(([, key]) => key === target)?.[0]
-  const learning = midi.learnTarget === target
 
-  const learnButton = (
-    <>
-      <button
-        className={learning ? 'learn active' : 'learn'}
-        onClick={() => midi.setLearnTarget(learning ? null : target)}
-        title="MIDI Learn: click, then move a knob/fader"
-      >
-        {learning ? 'Move a knob…' : 'Learn'}
-      </button>
-      {boundCc !== undefined && (
-        <button
-          className="unbind"
-          title={`CC ${boundCc} bound — click to clear`}
-          onClick={() => midi.clearMapping(Number(boundCc))}
-        >
-          CC {boundCc} ✕
-        </button>
-      )}
-    </>
+  // v0.8.3: no per-control Learn button — the row itself arms in
+  // learn mode (see the float/long branch below). The CC ✕ chip
+  // stays so an existing binding can be seen and cleared.
+  const boundChip = boundCc !== undefined && (
+    <button
+      className="unbind"
+      title={`CC ${boundCc} bound — click to clear`}
+      onClick={() => midi.clearMapping(Number(boundCc))}
+    >
+      CC {boundCc} ✕
+    </button>
   )
 
   if (isAudioDriven(input)) {
@@ -5411,14 +5631,19 @@ function IsfInputRow({
     const step = input.type === 'long' ? 1 : Math.max((max - min) / 200, 0.001)
     const v = typeof value === 'number' ? value : (input.default as number)
     return (
-      <div className="param-row" key={input.name}>
+      <div
+        className={`param-row${learnCls(learnMode, midi.learnTarget, target)}`}
+        key={input.name}
+        {...learnArmProps(midi, learnMode, target)}
+        title={learnMode ? `Click to arm ${input.label} for MIDI Learn` : undefined}
+      >
         <label title={input.description}>{input.label}</label>
         <input
           type="range" min={min} max={max} step={step} value={v}
           onChange={(e) => onChange(Number(e.target.value))}
         />
         <span className="value">{v.toFixed(2)}</span>
-        {learnButton}
+        {boundChip}
       </div>
     )
   }
@@ -5488,20 +5713,110 @@ function IsfInputRow({
   )
 }
 
+/**
+ * v0.8.3: a real rotary knob. A clock-dial pointer on the knob face
+ * rotates with the value (min ~7 o'clock, max ~5 o'clock); the exact
+ * number lives in the tooltip only, not under the knob. Drag left /
+ * right to change the value (right = up), Shift for fine adjustment.
+ * Arrow keys / Home / End work when the knob has focus. The pointer
+ * is driven by the value prop, so MIDI / animation moving the value
+ * moves the pointer too.
+ */
+function RotaryKnob({
+  label,
+  value,
+  min,
+  max,
+  step,
+  onChange,
+  format,
+  size = 36,
+}: {
+  label: string
+  value: number
+  min: number
+  max: number
+  step?: number
+  onChange: (v: number) => void
+  format: (v: number) => string
+  size?: number
+}) {
+  const frac = max === min ? 0 : Math.min(1, Math.max(0, (value - min) / (max - min)))
+  const deg = -135 + frac * 270
+  const stepSize = step ?? (max - min) / 100
+  const dragRef = useRef<{ startX: number; startValue: number } | null>(null)
+  const clamp = (v: number) => Math.min(max, Math.max(min, v))
+  return (
+    <div
+      className="rotary-dial"
+      style={{ width: size, height: size }}
+      role="slider"
+      tabIndex={0}
+      aria-label={label}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      aria-valuenow={value}
+      aria-valuetext={format(value)}
+      title={`${label}: ${format(value)} — drag left/right, Shift for fine`}
+      onPointerDown={(e) => {
+        if (e.button !== 0) return
+        dragRef.current = { startX: e.clientX, startValue: value }
+        ;(e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId)
+      }}
+      onPointerMove={(e) => {
+        const d = dragRef.current
+        if (!d) return
+        const span = max - min
+        const full = e.shiftKey ? span / 10 : span
+        onChange(clamp(d.startValue + ((e.clientX - d.startX) / 180) * full))
+      }}
+      onPointerUp={() => {
+        dragRef.current = null
+      }}
+      onPointerCancel={() => {
+        dragRef.current = null
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+          e.preventDefault()
+          onChange(clamp(value + stepSize))
+        } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+          e.preventDefault()
+          onChange(clamp(value - stepSize))
+        } else if (e.key === 'Home') {
+          e.preventDefault()
+          onChange(min)
+        } else if (e.key === 'End') {
+          e.preventDefault()
+          onChange(max)
+        }
+      }}
+    >
+      <div className="rotary-rotor" style={{ transform: `rotate(${deg}deg)` }}>
+        <span className="rotary-pointer" aria-hidden />
+      </div>
+    </div>
+  )
+}
+
 /** One pedal in the chain — a square stompbox (v0.8.1): 3 knobs
  *  across the top, a black footswitch filling the bottom half.
- *  The footswitch toggles bypass; the LED shows the state. Wet/dry
- *  ("Mix") stays as a slim slider between knobs and switch. MIDI
- *  Learn still works per knob (tiny Learn button under each dial).
- *  Reorder / remove live in the label row. */
+ *  The footswitch toggles bypass; the LED shows the state.
+ *  v0.8.3: no per-knob Learn button — in Learn mode (header LEARN
+ *  button) clicking a knob arms it, then wiggle a MIDI knob to bind.
+ *  The MIX button in the header flips the card to a single Mix knob
+ *  (wet/dry); reorder lives in the ⋯ menu. */
 function PedalRow({
   pedal,
   index,
   isFirst,
   isLast,
   midi,
+  learnMode,
   onToggle,
   onParam,
+  onWet,
+  onToggleMix,
   onMove,
   onRemove,
 }: {
@@ -5510,8 +5825,11 @@ function PedalRow({
   isFirst: boolean
   isLast: boolean
   midi: ReturnType<typeof useMidi>
+  learnMode: boolean
   onToggle: (enabled: boolean) => void
   onParam: (key: string, value: number) => void
+  onWet: (wet: number) => void
+  onToggleMix: () => void
   onMove: (dir: -1 | 1) => void
   onRemove: () => void
 }) {
@@ -5519,6 +5837,9 @@ function PedalRow({
   if (!def) return null
   const fmt = (knob: { step?: number }, value: number) =>
     (knob.step ?? 0) >= 1 ? String(Math.round(value)) : value.toFixed(2)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const mixTarget = `pedal:${pedal.id}:mix`
+  const mixCc = boundCc(midi, mixTarget)
   return (
     <div className={`pedal-row pedal-${pedal.type} ${pedal.enabled ? 'pedal-on' : 'pedal-off'}`}>
       <div className="pedal-head">
@@ -5532,31 +5853,85 @@ function PedalRow({
           </span>
         )}
         <span className="pedal-mini-btns">
-          <button className="pedal-mini" disabled={isFirst} onClick={() => onMove(-1)} title="Move earlier in the chain">↑</button>
-          <button className="pedal-mini" disabled={isLast} onClick={() => onMove(1)} title="Move later in the chain">↓</button>
+          <button
+            className={`pedal-mini pedal-mix-btn ${pedal.showMix ? 'active' : ''}`}
+            onClick={onToggleMix}
+            title={pedal.showMix ? 'Back to the three parameter knobs' : 'Flip to the single Mix knob (wet/dry blend)'}
+            aria-pressed={pedal.showMix}
+          >MIX</button>
+          <button
+            className="pedal-mini"
+            onClick={() => setMenuOpen((o) => !o)}
+            title="More — move this pedal in the chain"
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+          >⋯</button>
           <button className="pedal-mini" onClick={onRemove} title="Remove pedal">✕</button>
+          {menuOpen && (
+            <>
+              <span className="pedal-menu-backdrop" onClick={() => setMenuOpen(false)} aria-hidden />
+              <span className="pedal-menu" role="menu">
+                <button disabled={isFirst} onClick={() => { onMove(-1); setMenuOpen(false) }}>↑ Move earlier</button>
+                <button disabled={isLast} onClick={() => { onMove(1); setMenuOpen(false) }}>↓ Move later</button>
+              </span>
+            </>
+          )}
         </span>
       </div>
+      {pedal.showMix ? (
+        <div className="pedal-knobs pedal-knobs-mix">
+          <div
+            className={`pedal-knob pedal-knob-mix${learnCls(learnMode, midi.learnTarget, mixTarget)}`}
+            {...learnArmProps(midi, learnMode, mixTarget)}
+            title={learnMode ? `Click to arm ${def.label} Mix for MIDI Learn` : undefined}
+          >
+            <span className="pedal-knob-label">Mix</span>
+            <RotaryKnob
+              label={`${def.label} Mix`}
+              value={pedal.wet ?? 1}
+              min={0}
+              max={1}
+              step={0.01}
+              onChange={onWet}
+              format={(v) => v.toFixed(2)}
+              size={56}
+            />
+            <span className="pedal-knob-sub">0 dry · 1 wet</span>
+            {mixCc !== undefined && (
+              <button
+                className="pedal-learn bound"
+                title={`CC ${mixCc} bound — click to clear`}
+                onClick={() => midi.clearMapping(Number(mixCc))}
+              >
+                CC {mixCc} ✕
+              </button>
+            )}
+          </div>
+        </div>
+      ) : (
       <div className="pedal-knobs">
         {def.knobs.map((knob) => {
           const target = `pedal:${pedal.id}:${knob.key}`
           const boundCc = Object.entries(midi.mappings).find(([, key]) => key === target)?.[0]
-          const learning = midi.learnTarget === target
           const value = pedal.params[knob.key] ?? knob.default
           return (
-            <div className="pedal-knob" key={knob.key}>
+            <div
+              className={`pedal-knob${learnCls(learnMode, midi.learnTarget, target)}`}
+              key={knob.key}
+              {...learnArmProps(midi, learnMode, target)}
+              title={learnMode ? `Click to arm ${def.label} ${knob.label} for MIDI Learn` : undefined}
+            >
               <span className="pedal-knob-label">{knob.label}</span>
-              <input
-                type="range"
+              <RotaryKnob
+                label={`${def.label} ${knob.label}`}
+                value={value}
                 min={knob.min}
                 max={knob.max}
                 step={knob.step ?? (knob.max - knob.min) / 100}
-                value={value}
-                onChange={(e) => onParam(knob.key, Number(e.target.value))}
-                aria-label={`${def.label} ${knob.label}`}
+                onChange={(v) => onParam(knob.key, v)}
+                format={(v) => fmt(knob, v)}
               />
-              <span className="pedal-knob-value">{fmt(knob, value)}</span>
-              {boundCc !== undefined ? (
+              {boundCc !== undefined && (
                 <button
                   className="pedal-learn bound"
                   title={`CC ${boundCc} bound — click to clear`}
@@ -5564,19 +5939,12 @@ function PedalRow({
                 >
                   CC {boundCc} ✕
                 </button>
-              ) : (
-                <button
-                  className={learning ? 'pedal-learn active' : 'pedal-learn'}
-                  onClick={() => midi.setLearnTarget(learning ? null : target)}
-                  title="MIDI Learn: click, then move a knob/fader"
-                >
-                  {learning ? 'Move a knob…' : 'Learn'}
-                </button>
               )}
             </div>
           )
         })}
       </div>
+      )}
       <button
         type="button"
         className="pedal-switch"
@@ -5602,6 +5970,7 @@ function DeckCard({
   shaderError,
   isfValues,
   midi,
+  learnMode,
   camStatus,
   camError,
   clipError,
@@ -5639,6 +6008,8 @@ function DeckCard({
   onUninstall,
   onAddPedal,
   onTogglePedal,
+  onWetPedal,
+  onToggleMixPedal,
   onPedalParam,
   onMovePedal,
   onRemovePedal,
@@ -5650,6 +6021,7 @@ function DeckCard({
   shaderError: string
   isfValues: Record<string, Record<string, IsfValue>>
   midi: ReturnType<typeof useMidi>
+  learnMode: boolean
   camStatus: string
   camError: string
   clipError: string
@@ -5689,6 +6061,8 @@ function DeckCard({
   onUninstall: (file: string) => void
   onAddPedal: (type: PedalType) => void
   onTogglePedal: (id: string, enabled: boolean) => void
+  onWetPedal: (id: string, wet: number) => void
+  onToggleMixPedal: (id: string) => void
   onPedalParam: (id: string, key: string, value: number) => void
   onMovePedal: (id: string, dir: -1 | 1) => void
   onRemovePedal: (id: string) => void
@@ -5768,6 +6142,7 @@ function DeckCard({
                   value={activeValues[input.name] ?? input.default}
                   onChange={(v) => onIsfValue(input.name, v)}
                   midi={midi}
+                  learnMode={learnMode}
                 />
               ))}
             </>
@@ -5997,14 +6372,23 @@ function DeckCard({
             <option key={t.id} value={t.id}>{t.label}</option>
           ))}
         </select>
-        <button onClick={onFireTransition} title="Fire this layer's transition now">▶ Fire transition</button>
         <button
-          className={midi.learnTarget === `transition:${label}` ? 'learn active' : 'learn'}
-          onClick={() => midi.setLearnTarget(midi.learnTarget === `transition:${label}` ? null : `transition:${label}`)}
-          title="MIDI Learn: click, then hit a pad — that pad fires this layer's transition"
-        >
-          {midi.learnTarget === `transition:${label}` ? 'Hit a pad…' : 'Learn fire'}
-        </button>
+          data-learn-control
+          className={learnCls(learnMode, midi.learnTarget, `transition:${label}`).trim() || undefined}
+          {...learnArmProps(midi, learnMode, `transition:${label}`)}
+          onClick={onFireTransition}
+          title={learnMode ? "Click to arm this transition for MIDI Learn, then hit a pad" : "Fire this layer's transition now"}
+        >▶ Fire transition</button>
+        {boundNote(midi, `transition:${label}`) !== undefined && (
+          <button className="unbind" title={`Note ${boundNote(midi, `transition:${label}`)} bound — click to clear`} onClick={() => midi.clearNoteMapping(Number(boundNote(midi, `transition:${label}`)))}>
+            Note {boundNote(midi, `transition:${label}`)} ✕
+          </button>
+        )}
+        {boundCc(midi, `transition:${label}`) !== undefined && (
+          <button className="unbind" title={`CC ${boundCc(midi, `transition:${label}`)} bound — click to clear`} onClick={() => midi.clearMapping(Number(boundCc(midi, `transition:${label}`)))}>
+            CC {boundCc(midi, `transition:${label}`)} ✕
+          </button>
+        )}
         <span className="status">
           {TRANSITION_DEFS.find((t) => t.id === deck.transition)?.description ?? ''}
         </span>
@@ -6028,13 +6412,26 @@ function DeckCard({
         {index < 2 ? ' The crossfader still blends A/B underneath it.' : ''}
       </p>
 
-      <div className="param-row">
+      <div
+        className={`param-row${learnCls(learnMode, midi.learnTarget, `layer:${index}:opacity`)}`}
+        {...learnArmProps(midi, learnMode, `layer:${index}:opacity`)}
+        title={learnMode ? `Click to arm Layer ${label} level for MIDI Learn` : undefined}
+      >
         <label>Layer level</label>
         <input
           type="range" min={0} max={1} step={0.01} value={deck.opacity}
           onChange={(e) => onOpacity(Number(e.target.value))}
         />
         <span className="value">{deck.opacity.toFixed(2)}</span>
+        {boundCc(midi, `layer:${index}:opacity`) !== undefined && (
+          <button
+            className="unbind"
+            title={`CC ${boundCc(midi, `layer:${index}:opacity`)} bound — click to clear`}
+            onClick={() => midi.clearMapping(Number(boundCc(midi, `layer:${index}:opacity`)))}
+          >
+            CC {boundCc(midi, `layer:${index}:opacity`)} ✕
+          </button>
+        )}
       </div>
 
       <h4>Pedalboard — Deck {label}</h4>
@@ -6078,7 +6475,10 @@ function DeckCard({
             isFirst={idx === 0}
             isLast={idx === deck.pedals.length - 1}
             midi={midi}
+            learnMode={learnMode}
             onToggle={(enabled) => onTogglePedal(pedal.id, enabled)}
+            onWet={(wet) => onWetPedal(pedal.id, wet)}
+            onToggleMix={() => onToggleMixPedal(pedal.id)}
             onParam={(key, value) => onPedalParam(pedal.id, key, value)}
             onMove={(dir) => onMovePedal(pedal.id, dir)}
             onRemove={() => onRemovePedal(pedal.id)}

@@ -690,6 +690,12 @@ Gamepad API polling code runs clean with no pad connected. The
 camera pass is skipped entirely when a layer's camera is at
 identity, so unpatched layers cost nothing.
 
+## v0.8.3
+
+- Global MIDI Learn: one LEARN button in the header — click LEARN, click any control (pedal knob, mixer knob, crossfader, layer level, macro dial, ISF input, scene Fire / Prev / Next, overlay toggle, transition fire, map corner / warp handle), then wiggle a MIDI knob or hit a pad to bind it. One bind per Learn press, then Learn exits. The per-control Learn buttons are gone; CC ✕ / Note ✕ chips stay so bindings can be seen and cleared. Layer level is newly learnable (`layer:N:opacity`). Old mappings still load and work.
+- Rotary pedal knobs: a clock-dial pointer on the knob face (min ~7 o'clock, max ~5 o'clock), no number underneath — the exact value is in the tooltip. Drag left/right to change a knob (right = up), Shift for fine, arrow keys work when the knob has focus.
+- MIX flip: the MIX button in the pedal header (where the reorder arrows were — reorder is now in the ⋯ menu) flips a pedal's card to a single big Mix knob (0 = dry, 1 = fully effected), MIDI-learnable; flip back for the three parameter knobs. Mix is a persisted per-pedal value, wired through the wet/dry blend in the post shader.
+
 ## v0.8.2
 
 - Pedals: the extra per-pedal Mix slider is gone — exactly 3 knobs per pedal, no 4th control. Pedals run fully wet; the footswitch is the bypass. (Chorus keeps Mix as its third knob — it is one of the three.) Old saves load fine; any saved wet/dry value is ignored.

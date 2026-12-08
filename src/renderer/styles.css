@@ -470,6 +470,11 @@ body {
    * so the header stays one row at 720p. */
   .deck-header { gap: 8px; }
   .deck-header .tape-slot { display: none; }
+  /* v0.8.3: the header gained a LEARN button too. The "Electron"
+   * hint and the Learn hint line are the expendable bits — hide
+   * them on short screens so the buttons still fit one row. */
+  .deck-header .hint { display: none; }
+  .deck-header .learn-hint { display: none; }
 }
 
 .osd {
@@ -690,6 +695,67 @@ button.learn.active {
   text-shadow: 0 1px 0 #000;
 }
 
+/* v0.8.3: global MIDI Learn — one LEARN button in the header.
+ * Active = amber, lit like a record lamp. The hint line next to it
+ * says what to do next; it hides on short screens (the button's
+ * own amber state still shows Learn is on). */
+button.learn-header.active {
+  background: linear-gradient(180deg, #ffb000, #c67f00);
+  border-color: #000;
+  color: #111;
+  text-shadow: none;
+  box-shadow: 0 0 14px rgba(255, 176, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.4);
+}
+.learn-hint {
+  color: var(--amber);
+  font-size: 13px;
+  font-weight: bold;
+  white-space: nowrap;
+  text-shadow: 0 0 8px rgba(255, 176, 0, 0.4);
+}
+
+/* A learnable control, while Learn mode is on: dashed amber outline
+ * so you can see what can be grabbed. Armed = solid + glow. */
+.learnable {
+  outline: 1px dashed var(--amber);
+  outline-offset: 2px;
+  cursor: pointer;
+  border-radius: 4px;
+}
+/* While Learn mode is on, the control's own input must not move
+ * under the arming click — the click lands on the wrapper instead,
+ * so a slider never jumps and a checkbox never flips. Buttons
+ * (Fire, unbind ✕) are NOT covered: they need their own clicks,
+ * and the capture handler in App.tsx decides which fire. */
+.learnable input[type='range'],
+.learnable input[type='checkbox'],
+.learnable input[type='color'] {
+  pointer-events: none;
+}
+.learnable.learn-armed,
+.learn-armed {
+  outline: 2px solid var(--amber);
+  outline-offset: 2px;
+  box-shadow: 0 0 12px rgba(255, 176, 0, 0.45);
+  border-radius: 4px;
+}
+/* Map corner handles are SVG circles — stroke, not outline. */
+.map-handle.learnable {
+  stroke: var(--amber);
+  stroke-width: 1.5;
+  stroke-dasharray: 2 1.5;
+}
+.map-handle.learn-armed {
+  stroke: var(--amber);
+  stroke-width: 2.5;
+}
+/* The macro dial wrapper just lays the slider + value out inline. */
+.macro-dial {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 button.unbind { padding: 4px 8px; min-height: 28px; font-size: 12px; }
 
 .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -877,19 +943,92 @@ input[type='checkbox'] { accent-color: var(--amber); width: 18px; height: 18px; 
   max-width: 100%;
 }
 
-.pedal-knob input[type='range'] { width: 100%; }
-
-.pedal-knob input[type='range']::-webkit-slider-thumb {
-  width: 28px;
-  height: 28px;
-  margin-top: -12px;
+/* v0.8.3: rotary knobs. A clock-dial pointer on the knob face
+ * rotates with the value (min ~7 o'clock, max ~5 o'clock); the
+ * number lives in the tooltip only. Drag left/right (right = up),
+ * Shift for fine. */
+.rotary-dial {
+  position: relative;
+  flex: none;
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 35% 30%, #6a6a72, #3a3a40 55%, #17171a 100%);
+  border: 2px solid #000;
+  box-shadow:
+    0 3px 6px rgba(0, 0, 0, 0.7),
+    inset 0 1px 0 rgba(255, 255, 255, 0.25),
+    inset 0 -2px 4px rgba(0, 0, 0, 0.6);
+  cursor: ew-resize;
+  touch-action: none;
+  user-select: none;
+}
+.rotary-dial:focus-visible {
+  outline: 2px solid var(--amber);
+  outline-offset: 2px;
+}
+.rotary-rotor {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+}
+.rotary-pointer {
+  position: absolute;
+  top: 2px;
+  left: 50%;
+  width: 3px;
+  height: 42%;
+  margin-left: -1.5px;
+  border-radius: 2px;
+  background: var(--cream);
+  box-shadow: 0 0 4px rgba(0, 0, 0, 0.8);
 }
 
-.pedal-knob-value {
-  font-family: var(--mono);
-  font-size: 11px;
-  color: var(--amber);
-  text-shadow: 0 0 6px rgba(242, 197, 49, 0.5);
+.pedal-knob-sub {
+  font-size: 10px;
+  color: #b0b0b8;
+}
+
+/* The single Mix knob: one big dial, centred on the card. */
+.pedal-knobs-mix { justify-content: center; }
+.pedal-knob-mix { flex: none; min-width: 90px; }
+
+/* MIX flip button in the pedal header + the ⋯ overflow menu that
+ * now holds reorder (the ↑↓ arrows gave their spot to MIX). */
+.pedal-mini-btns { position: relative; }
+.pedal-mix-btn.active {
+  background: var(--amber);
+  color: #111;
+  text-shadow: none;
+}
+.pedal-menu-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 4;
+}
+.pedal-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  min-width: 130px;
+  background: #232328;
+  border: 1px solid #000;
+  border-radius: 4px;
+  box-shadow: 0 6px 14px rgba(0, 0, 0, 0.6);
+  overflow: hidden;
+}
+.pedal-menu button {
+  text-align: left;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  min-height: 30px;
+}
+.pedal-menu button:hover:not(:disabled) {
+  background: #34343b;
 }
 
 /* Tiny MIDI Learn under each dial / on the Mix row. */

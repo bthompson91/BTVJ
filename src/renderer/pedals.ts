@@ -48,9 +48,9 @@
 // stompbox. The old 4th params are gone (compressor attack/release
 // became one Speed knob driving both; mask lost Invert). A pedal's
 // knobs are p0/p1/p2 in the post shader (p3 is always 0 now).
-// Pedals run fully wet — there is no per-pedal mix knob (v0.8.2:
-// Brendan: 3 knobs per pedal, no extra Mix). "enabled" is the
-// bypass toggle (the footswitch).
+// "wet" is the per-pedal mix (v0.8.3: the Mix knob is back as a
+// flip view — one big knob, 0 = dry, 1 = fully effected).
+// "enabled" is the bypass toggle (the footswitch).
 // Chain order is the order in the array.
 
 export type PedalType =
@@ -97,6 +97,14 @@ export type PedalInstance = {
   id: string
   type: PedalType
   enabled: boolean
+  /** Wet/dry mix, 0 = dry signal, 1 = fully effected. v0.8.3:
+   *  the Mix knob is back — one big knob per pedal, shown when the
+   *  pedal card is flipped to Mix (see showMix). */
+  wet: number
+  /** True while the card is flipped to the single Mix knob. The
+   *  three parameter knobs are hidden, not deleted — their values
+   *  stay saved and come back when you flip back. */
+  showMix: boolean
   params: Record<string, number>
 }
 
@@ -338,6 +346,8 @@ export function newPedal(type: PedalType): PedalInstance {
     id: `${type}-${Date.now().toString(36)}-${Math.floor(Math.random() * 1000)}`,
     type,
     enabled: true,
+    wet: 1,
+    showMix: false,
     params: defaultParams(type),
   }
 }

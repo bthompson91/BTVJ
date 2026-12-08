@@ -42,17 +42,19 @@ function loadNoteMap(): Record<number, string> {
 
 /**
  * Web MIDI: list inputs, select one, MIDI Learn.
- * Click a parameter's Learn button, then move a knob/fader — the CC
- * that arrives gets bound to that target and saved to localStorage.
- * A target is either a built-in parameter key (e.g. "speed") or an
- * ISF input key "isf:<shaderId>:<inputName>". After that, moving the
- * knob live-adjusts the target (0..127 maps onto the target's
- * min..max range, via the onCc callback).
- * Note-on (v0.3): scene triggers. Hitting a pad/note while a scene
- * Learn button is waiting binds that note to the scene target
- * ("scene:<id>", "scene:next", "scene:prev", "overlay:toggle") and
- * saves it to localStorage (btvj.midiNotes). A bound note fires the
- * target at full value (via onNote); CCs can also fire scene targets
+ * v0.8.3: one LEARN button in the header arms learn mode; clicking
+ * a control arms it as the learn target, then the next CC / note
+ * that arrives gets bound to that target and saved to localStorage
+ * (and learn mode exits). A target is either a built-in parameter
+ * key (e.g. "speed") or an ISF input key
+ * "isf:<shaderId>:<inputName>". After that, moving the knob
+ * live-adjusts the target (0..127 maps onto the target's min..max
+ * range, via the onCc callback).
+ * Note-on (v0.3): scene triggers. Hitting a pad/note while a target
+ * is armed binds that note to the target ("scene:<id>",
+ * "scene:next", "scene:prev", "overlay:toggle") and saves it to
+ * localStorage (btvj.midiNotes). A bound note fires the target at
+ * full value (via onNote); CCs can also fire scene targets
  * (value > 0.5 counts as a hit).
  */
 export function useMidi(
